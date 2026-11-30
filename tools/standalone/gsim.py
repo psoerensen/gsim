@@ -12,11 +12,56 @@ def mapping(loader,node):
   out[key]=loader.construct_object(v,deep=True)
  return out
 Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,mapping)
+def marker_free_wire(doc):
+ allowed={'schema','output','relationship','animals','herd_size','generations',
+          'traits','seed','phenotyped','records_per_individual','missing_rate',
+          'maximum_memory_bytes','covariances'}
+ required={'relationship','animals','traits','covariances'}
+ if set(doc)-allowed or required-set(doc):
+  raise ValueError('invalid marker-free settings or missing relationship, animals, traits or covariances')
+ if doc['relationship'] not in ('pedigree','identity'):
+  raise ValueError('relationship must be pedigree or identity')
+ if 'output' in doc and (not isinstance(doc['output'],str) or not doc['output'].strip()):
+  raise ValueError('output must be a nonempty directory path')
+ traits=doc['traits']
+ if (not isinstance(traits,list) or not 1<=len(traits)<=64 or
+     any(not isinstance(t,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',t) or
+         t in ('0','animal','record_id','cohort','visit') for t in traits) or
+     len(set(traits))!=len(traits)):
+  raise ValueError('traits must contain 1..64 distinct non-reserved identifiers')
+ controls={'relationship':doc['relationship'],'traits':' '.join(traits)}
+ for key in ('animals','herd_size','generations','seed','phenotyped','records_per_individual','maximum_memory_bytes'):
+  if key in doc:
+   value=doc[key]
+   if type(value) is not int or not 0<=value<=2**53-1:
+    raise ValueError(f'{key} must be a nonnegative exact integer')
+   controls[key]=str(value)
+ if 'missing_rate' in doc:
+  missing=doc['missing_rate']
+  if type(missing) not in (int,float) or not 0<=missing<1:
+   raise ValueError('missing_rate must be in [0,1)')
+  controls['missing_rate']=format(missing,'.17g')
+ covariance=doc['covariances']
+ if not isinstance(covariance,dict) or set(covariance)!={'genetic','residual'}:
+  raise ValueError('covariances must contain genetic and residual matrices')
+ for name,matrix in covariance.items():
+  q=len(traits)
+  if (not isinstance(matrix,list) or len(matrix)!=q or
+      any(not isinstance(row,list) or len(row)!=q for row in matrix)):
+   raise ValueError(f'{name} covariance must be a trait-ordered square matrix')
+  if any(type(x) not in (int,float) or not math.isfinite(x) for row in matrix for x in row):
+   raise ValueError(f'{name} covariance must contain finite values')
+  controls[name+'_covariance']=' '.join(format(x,'.17g') for row in matrix for x in row)
+ return 'GSIM_MARKER_FREE 1\n'+''.join(key+' '+json.dumps(value)+'\n' for key,value in controls.items())
+
+
 def wire(path):
  path=Path(path).resolve(strict=True);text=path.read_text(encoding='utf-8-sig')
  if any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken,yaml.tokens.TagToken)) for t in yaml.scan(text)):raise ValueError('YAML anchors, aliases and tags are unsupported')
  doc=yaml.load(text,Loader=Loader)
  keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','maximum_memory_bytes','export_truth_phases'}
+ if isinstance(doc,dict) and doc.get('schema')=='gsim.marker_free/v1':
+  return marker_free_wire(doc)
  if isinstance(doc,dict) and doc.get('schema')=='gsim.gaussian_model/v1':
   if set(doc)-{'schema','inputs','seed','maximum_memory_bytes'} or not isinstance(doc.get('inputs'),dict) or set(doc['inputs'])!={'specification'}:raise ValueError('prepared Gaussian recipe requires inputs.specification and optional seed/memory controls')
   value=doc['inputs']['specification']
@@ -62,7 +107,7 @@ def wire(path):
   c['residual_covariance']=' '.join(format(x,'.17g') for row in a for x in row)
  return 'GSIM_SIMULATION 1\n'+''.join(k+' '+json.dumps(v,ensure_ascii=False)+'\n' for k,v in c.items())
 def main():
- p=argparse.ArgumentParser(prog='gsim');cmd=p.add_subparsers(dest='command',required=True);x=cmd.add_parser('simulate');x.add_argument('recipe',type=Path);x.add_argument('--output',required=True,type=Path);x.add_argument('--exe',type=Path);x.add_argument('--model-driver',type=Path);x.add_argument('--model-preparer',type=Path)
+ p=argparse.ArgumentParser(prog='gsim');cmd=p.add_subparsers(dest='command',required=True);x=cmd.add_parser('simulate');x.add_argument('recipe',type=Path);x.add_argument('--output',type=Path);x.add_argument('--exe',type=Path);x.add_argument('--model-driver',type=Path);x.add_argument('--model-preparer',type=Path)
  a=p.parse_args();started=time.perf_counter()
  document=yaml.load(a.recipe.read_text(encoding='utf-8-sig'),Loader=Loader)
  full_gaussian=isinstance(document,dict) and document.get('schema')=='gsim.gaussian_model/v1' and 'model' in document
@@ -73,7 +118,12 @@ def main():
    candidate=Path(__file__).resolve().parents[2]/'bin'/('gsim_native'+suffix)
    if candidate.is_file():exe=candidate;break
  if exe is None:raise ValueError('gsim_native not installed; supply --exe or install the standalone build')
- target=a.output.resolve()
+ if a.output is None:
+  if not isinstance(document,dict) or document.get('schema')!='gsim.marker_free/v1' or 'output' not in document:
+   p.error('--output is required unless the marker-free YAML declares output')
+  target=(a.recipe.resolve(strict=True).parent/document['output']).resolve()
+ else:
+  target=a.output.resolve()
  if target.exists():raise ValueError('preserve existing simulation output')
  if full_gaussian:
   allowed={'schema','model','design_inputs','seed','maximum_memory_bytes','maximum_dimension'}

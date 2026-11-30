@@ -15,6 +15,10 @@
 #include <numeric>
 #include <algorithm>
 #include <limits>
+#ifdef _WIN32
+#include <chrono>
+#include <thread>
+#endif
 namespace gsim::native {
 namespace {
 using U=std::uint64_t;using V=std::vector<double>;namespace fs=std::filesystem;
@@ -28,11 +32,217 @@ V factor(const V&a,U q){return gaussian_lower(a,q);}
 std::ofstream output(const fs::path&p){std::ofstream f(p,std::ios::binary);f.imbue(std::locale::classic());f<<std::setprecision(17);need(bool(f),"cannot open output: "+p.string());return f;}
 U checksum(const fs::path&p){std::ifstream f(p,std::ios::binary);need(bool(f),"cannot checksum input");U h=14695981039346656037ULL;char buf[65536];while(f){f.read(buf,sizeof buf);for(std::streamsize i=0;i<f.gcount();++i){h^=static_cast<unsigned char>(buf[i]);h*=1099511628211ULL;}}need(f.eof(),"checksum read error");return h;}
 std::vector<U> sample(const std::vector<metadata::SimulationSampleMetadata>&p,U k,U seed){std::vector<U> ix(p.size()),keys(p.size());std::iota(ix.begin(),ix.end(),0);for(U i=0;i<p.size();++i)keys[i]=breeding::stream(seed,p[i].individual_id,"rank","sampling")();std::partial_sort(ix.begin(),ix.begin()+k,ix.end(),[&](U a,U b){return keys[a]==keys[b]?p[a].individual_id<p[b].individual_id:keys[a]<keys[b];});ix.resize(k);return ix;}
+
+// Draw a Gaussian additive effect without marker inputs. Each herd is an
+// independent, parent-first pedigree, so only one relationship matrix is live.
+void simulate_marker_free(const std::map<std::string,std::string>& settings,
+                          const std::string& destination) {
+    const std::set<std::string> allowed{
+        "relationship", "animals", "herd_size", "generations", "traits", "seed",
+        "phenotyped", "records_per_individual", "missing_rate", "maximum_memory_bytes",
+        "genetic_covariance", "residual_covariance"
+    };
+    for (const auto& item : settings)
+        need(allowed.count(item.first), "unknown marker-free setting: " + item.first);
+    auto get = [&](const char* key, const char* fallback) {
+        const auto found = settings.find(key);
+        return found == settings.end() ? std::string(fallback) : found->second;
+    };
+    for (const auto key : {"relationship", "animals", "traits", "genetic_covariance", "residual_covariance"})
+        need(settings.count(key), std::string("missing marker-free setting: ") + key);
+    const auto relationship = settings.at("relationship");
+    const bool pedigree = relationship == "pedigree";
+    need(pedigree || relationship == "identity", "relationship must be pedigree or identity");
+    const auto traits = words(settings.at("traits"));
+    const U q = traits.size();
+    need(q > 0 && q <= 64, "marker-free simulation supports 1..64 traits");
+    std::set<std::string> distinct;
+    for (const auto& trait : traits)
+        need(distinct.insert(id(trait)).second && trait != "animal" && trait != "record_id"
+             && trait != "cohort" && trait != "visit", "duplicate or reserved marker-free trait name");
+    const U n = count(settings.at("animals"));
+    const U seed = count(get("seed", "1"));
+    const U observed = count(get("phenotyped", settings.at("animals").c_str()));
+    const U visits = count(get("records_per_individual", "2"));
+    const U budget = count(get("maximum_memory_bytes", "4294967296"));
+    const double missing = real(get("missing_rate", "0"));
+    need(n > 0 && n < std::numeric_limits<U>::max() && observed > 0 && observed <= n,
+         "invalid marker-free animal or phenotype count");
+    need(seed <= 9007199254740989ULL && visits > 0 && visits <= std::numeric_limits<U>::max()/observed/q,
+         "invalid marker-free seed or record count");
+    need(missing >= 0. && missing < 1., "missing_rate must be in [0,1)");
+    need(pedigree || (!settings.count("herd_size") && !settings.count("generations")),
+         "herd_size and generations require a pedigree");
+    const U herd = pedigree ? count(get("herd_size", "0")) : 1;
+    const U generations = pedigree ? count(get("generations", "0")) : 1;
+    need(herd > 0 && n % herd == 0 && generations > 0 && herd % generations == 0,
+         "pedigree requires complete herds with equally sized generations");
+    const U width = herd / generations;
+    need(!pedigree || (width >= 2 && width % 2 == 0), "each pedigree generation needs two equal parent pools");
+    const auto max_size = std::numeric_limits<std::size_t>::max();
+    need(herd <= max_size/herd && herd <= max_size/q && n <= max_size,
+         "marker-free simulation extent overflow");
+    // Include selection rankings only if a subset is requested.
+    const long double bytes = 8.L*herd*herd + (8.L*q + 16.L)*herd
+        + (observed < n ? 17.L*n : 0.L) + 32.L*q*q + 64.L*q;
+    need(bytes <= budget, "marker-free working-memory admission exceeds maximum_memory_bytes");
+
+    auto covariance = [&](const char* key) {
+        auto entries = words(settings.at(key));
+        need(entries.size() == q*q, std::string(key) + " extent differs from traits");
+        V values;
+        values.reserve(entries.size());
+        for (const auto& value : entries) values.push_back(real(value));
+        try {
+            return factor(values, q);
+        } catch (const std::runtime_error&) {
+            throw std::runtime_error(std::string(key) + " must be symmetric positive definite");
+        }
+    };
+    const V genetic_factor = covariance("genetic_covariance");
+    const V residual_factor = covariance("residual_covariance");
+    const auto label = [](U animal) { return "A" + std::to_string(animal + 1); };
+    std::vector<unsigned char> selected;
+    if (observed < n) {
+        std::vector<std::pair<U,U>> ranking;
+        ranking.reserve(n);
+        for (U i = 0; i < n; ++i)
+            ranking.emplace_back(breeding::stream(seed, label(i), "rank", "marker_free_sampling")(), i);
+        std::partial_sort(ranking.begin(), ranking.begin() + observed, ranking.end());
+        selected.resize(n);
+        for (U i = 0; i < observed; ++i) selected[ranking[i].second] = 1;
+    }
+
+    const fs::path out = fs::absolute(destination).lexically_normal();
+    const fs::path stage = out.string() + ".staging";
+    need(!fs::exists(out) && !fs::exists(stage), "preserve existing simulation output/staging directory");
+    need(fs::is_directory(out.parent_path()), "simulation output parent must exist");
+    need(fs::create_directory(stage), "cannot reserve the simulation staging directory");
+    auto ped = output(stage/"pedigree.csv");
+    auto truth = output(stage/"true_breeding_values.csv");
+    auto phenotypes = output(stage/"phenotypes.csv");
+    ped << "animal,sire,dam\n";
+    truth << "animal,trait,true_breeding_value\n";
+    phenotypes << "record_id,animal,cohort,visit";
+    for (const auto& trait : traits) phenotypes << ',' << trait;
+    phenotypes << '\n';
+
+    V relationship_matrix(herd*herd);
+    V genetic(herd*q), normal(q), residual(q);
+    std::vector<unsigned char> keep(q);
+    auto draw = [&](const V& lower, double* dest, const std::string& unit, const char* domain) {
+        for (U t = 0; t < q; ++t) normal[t] = breeding::stream(seed, unit, traits[t], domain).normal();
+        for (U t = 0; t < q; ++t) {
+            double value = 0.;
+            for (U k = 0; k <= t; ++k) value += lower[t+k*q]*normal[k];
+            need(std::isfinite(value), "nonfinite marker-free Gaussian draw");
+            dest[t] = value;
+        }
+    };
+    U occasions = 0, scalars = 0;
+    for (U first = 0; first < n; first += herd) {
+        for (U i = 0; i < herd; ++i) {
+            const auto animal = label(first+i);
+            const U cohort = i/width;
+            auto* values = genetic.data()+i*q;
+            draw(genetic_factor, values, animal, "marker_free_genetic");
+            U sire = herd, dam = herd;
+            auto* row = relationship_matrix.data()+i*herd;
+            row[i] = 1.;
+            if (cohort > 0) {
+                const U previous = (cohort-1)*width;
+                auto parent = [&](const char* side) {
+                    auto rng = breeding::stream(seed, animal, side, "marker_free_parent");
+                    const U range = width/2;
+                    const U threshold = (U{0}-range)%range;
+                    U word;
+                    do { word = rng(); } while (word < threshold);
+                    return word%range;
+                };
+                sire = previous + parent("sire");
+                dam = previous + width/2 + parent("dam");
+                const auto* sire_row = relationship_matrix.data()+sire*herd;
+                const auto* dam_row = relationship_matrix.data()+dam*herd;
+                for (U j = 0; j < i; ++j) {
+                    row[j] = .5*(sire_row[j]+dam_row[j]);
+                    relationship_matrix[j*herd+i] = row[j];
+                }
+                row[i] += .5*sire_row[dam];
+                const double variance = 1.-.25*(sire_row[sire]+dam_row[dam]);
+                need(variance > 0., "degenerate pedigree Mendelian variance");
+                const double scale = std::sqrt(variance);
+                for (U t = 0; t < q; ++t)
+                    values[t] = .5*(genetic[sire*q+t]+genetic[dam*q+t])+scale*values[t];
+            } else {
+                // Founders have zero covariance with earlier founders in this herd.
+                for (U j = 0; j < i; ++j) row[j] = relationship_matrix[j*herd+i] = 0.;
+            }
+            ped << animal << ',' << (sire == herd ? "0" : label(first+sire))
+                << ',' << (dam == herd ? "0" : label(first+dam)) << '\n';
+            for (U t = 0; t < q; ++t) truth << animal << ',' << traits[t] << ',' << values[t] << '\n';
+            if (!selected.empty() && !selected[first+i]) continue;
+            for (U visit = 0; visit < visits; ++visit) {
+                const auto unit = animal + ":" + std::to_string(visit+1);
+                for (U t = 0; t < q; ++t)
+                    keep[t] = breeding::stream(seed, unit, traits[t], "marker_free_missing").uniform() >= missing;
+                if (std::none_of(keep.begin(), keep.end(), [](auto value) { return value != 0; })) continue;
+                draw(residual_factor, residual.data(), unit, "marker_free_residual");
+                phenotypes << unit << ',' << animal << ',' << cohort << ',' << visit+1;
+                for (U t = 0; t < q; ++t) {
+                    phenotypes << ',';
+                    if (keep[t]) {
+                        const double phenotype = values[t]+residual[t];
+                        need(std::isfinite(phenotype), "nonfinite marker-free phenotype");
+                        phenotypes << phenotype;
+                        ++scalars;
+                    } else phenotypes << "NA";
+                }
+                phenotypes << '\n';
+                ++occasions;
+            }
+        }
+    }
+    need(occasions > 0, "all marker-free phenotypes are missing");
+    ped.close();
+    truth.close();
+    phenotypes.close();
+    need(bool(ped) && bool(truth) && bool(phenotypes), "marker-free data write failed");
+    auto report = output(stage/"simulation.json");
+    report << "{\n  \"format\": \"gsim.marker_free/v1\",\n  \"relationship\": "
+           << std::quoted(relationship) << ",\n  \"seed\": " << seed
+           << ",\n  \"animals\": " << n << ",\n  \"phenotyped\": " << observed
+           << ",\n  \"traits\": " << q << ",\n  \"records_per_individual\": " << visits
+           << ",\n  \"observation_units\": " << occasions << ",\n  \"observed_scalars\": " << scalars
+           << ",\n  \"genotyped\": 0,\n  \"markers\": 0,\n  \"files_fnv1a64\": {";
+    bool first_file = true;
+    for (const auto name : {"pedigree.csv", "true_breeding_values.csv", "phenotypes.csv"}) {
+        report << (first_file ? "\n" : ",\n") << "    " << std::quoted(name) << ": "
+               << std::quoted(std::to_string(checksum(stage/name)));
+        first_file = false;
+    }
+    report << "\n  }\n}\n";
+    report.close();
+    need(bool(report), "marker-free simulation manifest write failed");
+    for (unsigned attempt = 0;; ++attempt) {
+        need(!fs::exists(out), "preserve existing simulation output");
+        std::error_code error;
+        fs::rename(stage, out, error);
+        if (!error) break;
+#ifdef _WIN32
+        if (attempt < 19 && (error == std::errc::permission_denied || error == std::errc::device_or_resource_busy)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
+#endif
+        throw fs::filesystem_error("cannot publish marker-free simulation", stage, out, error);
+    }
+}
 }
 void simulate_recipe(const std::string& wire,const std::string& destination){
  if(wire.rfind("GSIM_GAUSSIAN 1",0)==0){simulate_gaussian_recipe(wire,destination);return;}
- std::istringstream config(wire);config.imbue(std::locale::classic());std::string magic;std::getline(config,magic);if(!magic.empty()&&magic.back()=='\r')magic.pop_back();need(magic=="GSIM_SIMULATION 1","unsupported simulation wire version");
+ std::istringstream config(wire);config.imbue(std::locale::classic());std::string magic;std::getline(config,magic);if(!magic.empty()&&magic.back()=='\r')magic.pop_back();need(magic=="GSIM_SIMULATION 1" || magic=="GSIM_MARKER_FREE 1","unsupported simulation wire version");
  std::map<std::string,std::string> c;std::string key,value;while(config>>key){need(bool(config>>std::quoted(value)),"malformed simulation setting");need(c.emplace(key,value).second,"duplicate simulation setting");}need(config.eof(),"malformed simulation settings");
+ if(magic=="GSIM_MARKER_FREE 1"){simulate_marker_free(c,destination);return;}
  const std::set<std::string> allowed{"pedigree","variants","founders","effects","traits","seed","genotyped","phenotyped","records_per_individual","visits","missing_rate","residual_covariance","maximum_memory_bytes","export_truth_phases"};for(const auto&kv:c)need(allowed.count(kv.first),"unknown simulation setting: "+kv.first);
  for(auto k:{"pedigree","variants","founders","effects","traits"})need(c.count(k),std::string("missing simulation setting: ")+k);
  auto get=[&](const char*k,const char*d){return c.count(k)?c.at(k):std::string(d);};

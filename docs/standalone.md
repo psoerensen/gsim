@@ -58,6 +58,41 @@ roxygen2. R/standalone outputs and legacy RNG/meiosis/record results were verifi
 on a bounded Windows fixture; Linux/HPC qualification is a separate check.
 
 
+## Marker-free pedigree and random-intercept populations
+
+The standalone schema `gsim.marker_free/v1` generates breeding values and
+repeated phenotypes directly in gsim. Run
+`gsim simulate simulation.yml` or `gsuite sim simulation.yml` with the matching
+standalone installations. Declare `output` relative to the YAML file, or
+supply `--output` on the command line. The output parent must exist, and gsim
+publishes into a fresh directory.
+
+The recipe declares `relationship` as `pedigree` or `identity`, a positive
+`animals` count, ordered `traits`, and the two trait-ordered positive-definite
+`covariances` matrices named `genetic` and `residual`. Both relationships
+support `seed`, `phenotyped`, `records_per_individual`, `missing_rate` and
+`maximum_memory_bytes`. Defaults are seed 1, all animals selected for
+phenotyping, two recording opportunities, no missingness and a 4 GiB
+workspace allowance. The missingness stream acts independently on each
+trait and occasion. Occasions with every trait missing are omitted.
+
+For pedigree populations, declare `herd_size` and `generations`. Animals
+fill independent equal-sized herds. Each herd has equal-sized generations
+with two equal parent pools. Parents come from the preceding generation.
+Breeding values follow the numerator relationship covariance, with
+Mendelian variance adjusted for parental inbreeding. Only one herd's
+relationship matrix is stored, so its dense workspace depends on herd size.
+Identity populations draw independent breeding values and omit the two
+herd settings.
+
+Outputs are `pedigree.csv`, `phenotypes.csv`, `true_breeding_values.csv` and
+`simulation.json`. Phenotypes provide the recording occasion, animal,
+cohort, visit and observed trait values. There are zero markers and zero
+genotyped animals. This standalone mode generates data for additive
+pedigree and independent random-intercept models with independent residual
+occasions. Serial, spatial, regression and supplied-kernel examples require
+additional simulation designs.
+
 ## Covariance-matched Gaussian model fixtures
 
 Schema `gsim.gaussian_model/v1` accepts `model`, named `design_inputs`, optional
