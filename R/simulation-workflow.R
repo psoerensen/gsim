@@ -19,7 +19,7 @@ gsim_simulate <- function(simulation, output, base_directory = ".") {
   if(is.list(simulation)&&identical(simulation$schema,"gsim.gaussian_model/v1"))
     return(.gsim_gaussian_simulate(simulation,output,base_directory))
   allowed <- c("schema","inputs","traits","seed","genotyped","phenotyped","records_per_individual","visits",
-               "missing_rate","residual_covariance","individual_environment_covariance","maximum_memory_bytes")
+               "missing_rate","residual_covariance","individual_environment_covariance","dominance_covariance","dominance_ridge","maximum_memory_bytes")
   if(!is.list(simulation)||is.null(names(simulation))||anyDuplicated(names(simulation))||
      any(!names(simulation)%in%allowed)||!identical(simulation$schema,"gsim.simulation/v1"))
     stop("Invalid simulation schema or unknown keys.",call.=FALSE)
@@ -49,7 +49,12 @@ gsim_simulate <- function(simulation, output, base_directory = ".") {
     v<-simulation$missing_rate;if(!is.numeric(v)||length(v)!=1||!is.finite(v))stop("missing_rate must be finite numeric")
     lines<-c(lines,paste("missing_rate",quote(sprintf("%.17g",v))))
   }
-  for(k in c("residual_covariance","individual_environment_covariance")) {
+  if(!is.null(simulation$dominance_ridge)) {
+    v<-simulation$dominance_ridge
+    if(!is.numeric(v)||length(v)!=1||!is.finite(v)||v<0)stop("dominance_ridge must be finite and nonnegative")
+    lines<-c(lines,paste("dominance_ridge",quote(sprintf("%.17g",v))))
+  }
+  for(k in c("residual_covariance","individual_environment_covariance","dominance_covariance")) {
     a <- simulation[[k]]
     if(is.null(a)) next
     if(!is.matrix(a)||!is.numeric(a)||!identical(dim(a),rep(length(traits),2))||any(!is.finite(a)))

@@ -232,7 +232,7 @@ def wire(path):
  path=Path(path).resolve(strict=True);text=path.read_text(encoding='utf-8-sig')
  if any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken,yaml.tokens.TagToken)) for t in yaml.scan(text)):raise ValueError('YAML anchors, aliases and tags are unsupported')
  doc=yaml.load(text,Loader=Loader)
- keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','individual_environment_covariance','maximum_memory_bytes','export_truth_phases','output'}
+ keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','individual_environment_covariance','dominance_covariance','dominance_ridge','maximum_memory_bytes','export_truth_phases','ancestry','serial_residual','output'}
  if isinstance(doc,dict) and doc.get('schema')=='gsim.marker_free/v1':
   return marker_free_wire(doc)
  if isinstance(doc,dict) and doc.get('schema')=='gsim.crosses/v1':
@@ -255,7 +255,10 @@ def wire(path):
   raise ValueError('output must be a nonempty directory path')
  if 'records_per_individual' in doc and 'visits' in doc:raise ValueError('specify records_per_individual or legacy visits, not both')
  inputs=doc.get('inputs');traits=doc.get('traits')
- if not isinstance(inputs,dict) or set(inputs)!={'pedigree','variants','founders','effects'}:raise ValueError('inputs must name pedigree, variants, founders and effects')
+ phased='ancestry' in doc
+ effect_input='founder_ancestries' if phased else 'effects'
+ if not isinstance(inputs,dict) or set(inputs)!={'pedigree','variants','founders',effect_input}:
+  raise ValueError(f'inputs must name pedigree, variants, founders and {effect_input}')
  if not isinstance(traits,list) or not traits or any(not isinstance(t,str) for t in traits):raise ValueError('traits must be a nonempty string list')
  if any(not re.fullmatch(r'[A-Za-z0-9_.-]+',t) or t=='0' for t in traits):raise ValueError('invalid trait identity')
  c={}
@@ -277,15 +280,54 @@ def wire(path):
   v=doc['missing_rate']
   if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v):raise ValueError('missing_rate must be finite numeric')
   c['missing_rate']=format(v,'.17g')
+ if 'serial_residual' in doc:
+  serial=doc['serial_residual']
+  kind=serial.get('type') if isinstance(serial,dict) else None
+  parameter={'ar1':'correlation','exponential':'rate'}.get(kind) if isinstance(kind,str) else None
+  if parameter is None or not {'type',parameter} <= set(serial) <= {'type',parameter,'positions'}:
+   raise ValueError('serial_residual requires AR1 correlation or exponential rate and optional positions')
+  value=serial[parameter]
+  if type(value) not in (int,float) or not math.isfinite(value):
+   raise ValueError('serial residual parameter must be finite numeric')
+  c['serial_residual_type']=kind
+  c['serial_residual_parameter']=format(value,'.17g')
+  if 'positions' in serial:
+   positions=serial['positions']
+   if not isinstance(positions,list) or any(type(x) not in (int,float) or not math.isfinite(x) for x in positions):
+    raise ValueError('serial positions must be a list of finite numbers')
+   c['serial_residual_positions']=' '.join(format(value,'.17g') for value in positions)
  q=len(traits)
- for key in ('residual_covariance','individual_environment_covariance'):
+ def covariance_entries(matrix,width,name):
+  if not isinstance(matrix,list) or len(matrix)!=width or any(not isinstance(row,list) or len(row)!=width for row in matrix):
+   raise ValueError(name+' must be a square matrix in the declared order')
+  if any(type(x) not in (int,float) or not math.isfinite(x) for row in matrix for x in row):
+   raise ValueError(name+' must be finite numeric')
+  return ' '.join(format(x,'.17g') for row in matrix for x in row)
+ if phased:
+  ancestry=doc['ancestry']
+  if not isinstance(ancestry,dict) or not {'labels','snp_covariance'} <= set(ancestry) <= {'labels','snp_covariance','lap'}:
+   raise ValueError('ancestry requires labels and snp_covariance, with optional lap')
+  labels=ancestry['labels']
+  if (not isinstance(labels,list) or not 2<=len(labels)<=255 or
+      any(not isinstance(b,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',b) or b=='0' for b in labels) or
+      len(set(labels))!=len(labels)):
+   raise ValueError('ancestry labels must be 2..255 distinct nonzero identifiers')
+  c['ancestry_labels']=' '.join(labels)
+  c['ancestry_snp_covariance']=covariance_entries(ancestry['snp_covariance'],len(labels)*q,'ancestry.snp_covariance')
+  if 'lap' in ancestry:
+   lap=ancestry['lap']
+   if not isinstance(lap,dict) or set(lap)!={'reference_ancestry','covariance'} or lap['reference_ancestry'] not in labels:
+    raise ValueError('ancestry.lap requires a declared reference_ancestry and covariance')
+   c['ancestry_reference']=lap['reference_ancestry']
+   c['ancestry_lap_covariance']=covariance_entries(lap['covariance'],(len(labels)-1)*q,'ancestry.lap.covariance')
+ if 'dominance_ridge' in doc:
+  ridge=doc['dominance_ridge']
+  if isinstance(ridge,bool) or not isinstance(ridge,(int,float)) or not math.isfinite(ridge) or ridge<0:
+   raise ValueError('dominance_ridge must be finite and nonnegative')
+  c['dominance_ridge']=format(ridge,'.17g')
+ for key in ('residual_covariance','individual_environment_covariance','dominance_covariance'):
   if key not in doc:continue
-  matrix=doc[key]
-  if not isinstance(matrix,list) or len(matrix)!=q or any(not isinstance(row,list) or len(row)!=q for row in matrix):
-   raise ValueError(key+' must be a trait-ordered square matrix')
-  if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) for row in matrix for x in row):
-   raise ValueError(key+' must be finite numeric')
-  c[key]=' '.join(format(x,'.17g') for row in matrix for x in row)
+  c[key]=covariance_entries(doc[key],q,key)
  return 'GSIM_SIMULATION 1\n'+''.join(k+' '+json.dumps(v,ensure_ascii=False)+'\n' for k,v in c.items())
 def main():
  p=argparse.ArgumentParser(prog='gsim');cmd=p.add_subparsers(dest='command',required=True);x=cmd.add_parser('simulate');x.add_argument('recipe',type=Path);x.add_argument('--output',type=Path);x.add_argument('--exe',type=Path);x.add_argument('--model-driver',type=Path);x.add_argument('--model-preparer',type=Path)

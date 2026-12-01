@@ -4,8 +4,11 @@
 #include "meiosis_core.h"
 #include "packed_chromosome.h"
 #include "bed_storage.h"
+#include "hap_storage.h"
 #include "metadata_storage.h"
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -765,6 +768,226 @@ void simulate_marker_free(const std::map<std::string,std::string>& settings,
     need(bool(report), "marker-free simulation manifest write failed");
     publish_simulation(stage, out);
 }
+
+// Origin bytes follow the very same crossover boundaries as the packed
+// allele phases. Internally each animal's origin row is contiguous. Exports
+// transpose that layout in bounded tiles to the existing phased-input format.
+struct MarkerAncestry {
+    U n, m, q, reference;
+    std::vector<std::string> labels;
+    std::array<std::vector<unsigned char>, 2> origin;
+    std::vector<U> founder;
+    V snp_lower, lap_lower, frequency, fraction, lap_truth;
+
+    MarkerAncestry(const std::map<std::string,std::string>& settings,
+                   const std::map<std::string,U>& index, const std::vector<U>& sire,
+                   U markers, U traits)
+        : n(sire.size()), m(markers), q(traits), reference(0),
+          labels(words(settings.at("ancestry_labels"))), founder(n, labels.size()) {
+        const U breeds = labels.size();
+        need(breeds >= 2 && breeds <= 255, "ancestry bytes require 2..255 labels");
+        need(n <= std::numeric_limits<std::size_t>::max()/m, "ancestry extent overflow");
+        std::map<std::string,U> codes;
+        for (U b = 0; b < breeds; ++b)
+            need(codes.emplace(id(labels[b]),b).second, "duplicate ancestry label");
+        const auto matrix = [&](const char* key, U width) {
+            V values;
+            for (const auto& entry : words(settings.at(key))) values.push_back(real(entry));
+            return factor(values,width);
+        };
+        snp_lower = matrix("ancestry_snp_covariance", breeds*q);
+        if (settings.count("ancestry_lap_covariance")) {
+            reference = codes.at(settings.at("ancestry_reference"));
+            lap_lower = matrix("ancestry_lap_covariance", (breeds-1)*q);
+        }
+        std::ifstream input(settings.at("founder_ancestries"));
+        need(bool(input), "cannot read founder ancestries");
+        std::vector<U> counts(breeds);
+        std::string animal, label;
+        while (input >> animal) {
+            need(bool(input >> label) && index.count(animal) && codes.count(label),
+                 "invalid founder ancestry row");
+            const U i = index.at(animal);
+            need(sire[i] == n && founder[i] == breeds, "ancestry must label each founder once");
+            founder[i] = codes.at(label);
+            ++counts[founder[i]];
+        }
+        need(input.eof(), "cannot finish reading founder ancestries");
+        need(std::all_of(counts.begin(),counts.end(),[](U v){return v>0;}),
+             "every ancestry needs a founder");
+        for (auto& phase : origin) phase.resize(n*m);
+        fraction.assign(n*breeds,0.);
+        frequency.assign(m*breeds,0.);
+        for (U i = 0; i < n; ++i) {
+            if (sire[i] != n) continue;
+            need(founder[i] < breeds, "missing founder ancestry for " + std::to_string(i+1));
+            const auto code = static_cast<unsigned char>(founder[i]);
+            for (auto& phase : origin) std::fill_n(phase.data()+i*m,m,code);
+            fraction[i*breeds+code] = 1.;
+        }
+    }
+
+    void transmit(U child, U parent, U destination, U phase,
+                  const std::vector<U>& boundaries) {
+        U first = 0;
+        for (U last : boundaries) {
+            std::copy(origin[phase].data()+parent*m+first,
+                      origin[phase].data()+parent*m+last,
+                      origin[destination].data()+child*m+first);
+            phase ^= 1;
+            first = last;
+        }
+        std::copy(origin[phase].data()+parent*m+first,
+                  origin[phase].data()+parent*m+m,
+                  origin[destination].data()+child*m+first);
+    }
+
+    void ancestry_fraction(U child, U sire, U dam) {
+        const U breeds = labels.size();
+        for (U b = 0; b < breeds; ++b)
+            fraction[child*breeds+b] = .5*(fraction[sire*breeds+b]+fraction[dam*breeds+b]);
+    }
+
+    V values(const PhasedHaplotypeMatrix& h1, const PhasedHaplotypeMatrix& h2,
+             const metadata::ValidatedVariantMetadata& variants,
+             const std::vector<std::string>& traits, U seed) {
+        const U breeds = labels.size(), width = breeds*q;
+        V genetic(n*q,0.);
+        const bool lap = !lap_lower.empty();
+        if (lap) lap_truth.assign(n*q,0.);
+        std::vector<U> counts(breeds);
+        for (U i = 0; i < n; ++i)
+            if (founder[i] < breeds) ++counts[founder[i]];
+        V draw(width), snp(width), lap_weights(lap ? width-q : 0);
+        const auto effects = [&](V& effects, const V& lower, const std::string& marker,
+                                 const char* stream, bool nonreference) {
+            const U dimension = effects.size();
+            U axis = 0;
+            for (U b = 0; b < breeds; ++b) {
+                if (nonreference && b == reference) continue;
+                for (const auto& trait : traits)
+                    draw[axis++] = breeding::stream(seed,marker,labels[b]+":"+trait,stream).normal();
+            }
+            for (U i = 0; i < dimension; ++i) {
+                effects[i] = 0.;
+                for (U k = 0; k <= i; ++k) effects[i] += lower[i+k*dimension]*draw[k];
+            }
+        };
+        for (U j = 0; j < m; ++j) {
+            auto* p = frequency.data()+j*breeds;
+            for (U i = 0; i < n; ++i)
+                if (founder[i] < breeds) p[founder[i]] += h1.allele(i,j)+h2.allele(i,j);
+            for (U b = 0; b < breeds; ++b) p[b] /= 2.*static_cast<double>(counts[b]);
+            const auto& marker = variants.records()[j].marker_id;
+            effects(snp,snp_lower,marker,"ancestry_snp_effect",false);
+            if (lap) effects(lap_weights,lap_lower,marker,"ancestry_lap_effect",true);
+            for (U i = 0; i < n; ++i) {
+                const U b1 = origin[0][i*m+j], b2 = origin[1][i*m+j];
+                const double a = h1.allele(i,j)-p[b1], b = h2.allele(i,j)-p[b2];
+                for (U t = 0; t < q; ++t)
+                    genetic[i+t*n] += a*snp[b1*q+t]+b*snp[b2*q+t];
+                if (!lap) continue;
+                U contrast = 0;
+                for (U ancestry = 0; ancestry < breeds; ++ancestry) {
+                    if (ancestry == reference) continue;
+                    const double local = (b1==ancestry)+(b2==ancestry)-2.*fraction[i*breeds+ancestry];
+                    for (U t = 0; t < q; ++t)
+                        lap_truth[i+t*n] += local*lap_weights[contrast*q+t];
+                    ++contrast;
+                }
+            }
+        }
+        if (lap)
+            for (U i = 0; i < genetic.size(); ++i) genetic[i] += lap_truth[i];
+        return genetic;
+    }
+
+    std::vector<std::string> write(const fs::path& stage,
+            const PhasedHaplotypeMatrix& h1, const PhasedHaplotypeMatrix& h2,
+            const metadata::ValidatedVariantMetadata& variants,
+            const std::vector<metadata::SimulationSampleMetadata>& population,
+            const std::vector<U>& selected, const std::vector<std::string>& traits) const {
+        std::vector<std::string> files{"genotypes.hap","ancestry_h1.bin","ancestry_h2.bin",
+            "phase_samples.csv","phase_markers.csv","ancestry_frequencies.csv",
+            "founder_ancestries.csv","ancestry_fractions.csv"};
+        PhasedHapSink hap((stage/files[0]).string(),selected.size(),false);
+        hap.begin_chromosome(m);
+        constexpr U tile = 128;
+        for (U first = 0; first < selected.size(); first += tile) {
+            const U width = std::min<U>(tile, selected.size()-first);
+            PhasedHaplotypeMatrix a(width,m), b(width,m);
+            for (U j = 0; j < m; ++j)
+                for (U i = 0; i < width; ++i) {
+                    a.set_allele(i,j,h1.allele(selected[first+i],j));
+                    b.set_allele(i,j,h2.allele(selected[first+i],j));
+                }
+            hap.write_batch(a,b,first);
+        }
+        hap.finalize();
+        const auto write_origin = [&](U side) {
+            auto file = output(stage/files[1+side]);
+            std::vector<char> column(selected.size());
+            for (U j = 0; j < m; ++j) {
+                for (U i = 0; i < selected.size(); ++i)
+                    column[i] = static_cast<char>(origin[side][selected[i]*m+j]);
+                file.write(column.data(),column.size());
+            }
+            file.close();
+            need(bool(file), "ancestry origin write failed");
+        };
+        write_origin(0);
+        write_origin(1);
+        auto samples = output(stage/files[3]);
+        auto markers = output(stage/files[4]);
+        auto frequencies = output(stage/files[5]);
+        auto founders = output(stage/files[6]);
+        auto fractions = output(stage/files[7]);
+        samples << "FID,IID,individual\n";
+        for (U i : selected) {
+            const auto& row = population[i];
+            samples << id(row.family_id) << ',' << row.individual_id << ',' << row.individual_id << '\n';
+        }
+        markers << "chromosome,marker,position,allele1,allele2\n";
+        frequencies << "marker";
+        fractions << "individual";
+        founders << "individual,ancestry\n";
+        for (const auto& label : labels) {
+            frequencies << ',' << label;
+            fractions << ',' << label;
+        }
+        frequencies << '\n';
+        fractions << '\n';
+        for (U j = 0; j < m; ++j) {
+            const auto& row = variants.records()[j];
+            markers << id(row.chromosome) << ',' << row.marker_id << ',' << row.base_pair_position
+                    << ',' << id(row.allele1) << ',' << id(row.allele2) << '\n';
+            frequencies << row.marker_id;
+            for (U b = 0; b < labels.size(); ++b) frequencies << ',' << frequency[j*labels.size()+b];
+            frequencies << '\n';
+        }
+        for (U i = 0; i < n; ++i) {
+            fractions << population[i].individual_id;
+            for (U b = 0; b < labels.size(); ++b) fractions << ',' << fraction[i*labels.size()+b];
+            fractions << '\n';
+            if (founder[i] < labels.size()) founders << population[i].individual_id << ',' << labels[founder[i]] << '\n';
+        }
+        for (auto* file : {&samples,&markers,&frequencies,&founders,&fractions}) {
+            file->close();
+            need(bool(*file),"ancestry metadata write failed");
+        }
+        if (!lap_truth.empty()) {
+            files.push_back("true_lap_values.csv");
+            auto truth = output(stage/files.back());
+            truth << "animal,trait,true_lap\n";
+            for (U i = 0; i < n; ++i)
+                for (U t = 0; t < q; ++t)
+                    truth << population[i].individual_id << ',' << traits[t] << ',' << lap_truth[i+t*n] << '\n';
+            truth.close();
+            need(bool(truth),"LAP truth write failed");
+        }
+        return files;
+    }
+};
 }
 void simulate_recipe(const std::string& wire,const std::string& destination){
  if(wire.rfind("GSIM_GAUSSIAN 1",0)==0){simulate_gaussian_recipe(wire,destination);return;}
@@ -772,19 +995,81 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  std::map<std::string,std::string> c;std::string key,value;while(config>>key){need(bool(config>>std::quoted(value)),"malformed simulation setting");need(c.emplace(key,value).second,"duplicate simulation setting");}need(config.eof(),"malformed simulation settings");
  if(magic=="GSIM_MARKER_FREE 1"){simulate_marker_free(c,destination);return;}
  if(magic=="GSIM_CROSSES 1"){simulate_crosses(c,destination);return;}
- const std::set<std::string> allowed{"pedigree","variants","founders","effects","traits","seed","genotyped","phenotyped","records_per_individual","visits","missing_rate","residual_covariance","individual_environment_covariance","maximum_memory_bytes","export_truth_phases"};for(const auto&kv:c)need(allowed.count(kv.first),"unknown simulation setting: "+kv.first);
- for(auto k:{"pedigree","variants","founders","effects","traits"})need(c.count(k),std::string("missing simulation setting: ")+k);
+ const std::set<std::string> allowed{"pedigree","variants","founders","effects","traits","seed","genotyped","phenotyped","records_per_individual","visits","missing_rate","residual_covariance","individual_environment_covariance","dominance_covariance","dominance_ridge","maximum_memory_bytes","export_truth_phases","founder_ancestries",
+  "ancestry_labels","ancestry_snp_covariance","ancestry_reference","ancestry_lap_covariance",
+  "serial_residual_type","serial_residual_parameter","serial_residual_positions"};for(const auto&kv:c)need(allowed.count(kv.first),"unknown simulation setting: "+kv.first);
+ const bool phased = c.count("ancestry_labels") != 0;
+ need(phased == (c.count("founder_ancestries") != 0) &&
+      phased == (c.count("ancestry_snp_covariance") != 0) &&
+      (c.count("ancestry_reference") == c.count("ancestry_lap_covariance")) &&
+      (phased || !c.count("ancestry_reference")) &&
+      phased != (c.count("effects") != 0), "invalid phased/ordinary marker effect settings");
+ for(auto k:{"pedigree","variants","founders","traits"})need(c.count(k),std::string("missing simulation setting: ")+k);
+ const std::vector<std::string> input_names{"pedigree","variants","founders",
+     phased ? "founder_ancestries" : "effects"};
  auto get=[&](const char*k,const char*d){return c.count(k)?c.at(k):std::string(d);};
  auto traits=words(c.at("traits"));U q=traits.size();need(q>0&&q<=64,"workflow supports 1..64 traits");std::set<std::string> distinct;for(auto&t:traits)need(distinct.insert(id(t)).second,"duplicate trait");
  need(!(c.count("records_per_individual")&&c.count("visits")),"specify records_per_individual or legacy visits, not both");
  U seed=count(get("seed","1")),visits=count(c.count("records_per_individual")?c.at("records_per_individual"):get("visits","1")),budget=count(get("maximum_memory_bytes","4294967296"));need(seed<=9007199254740981ULL&&visits>0,"invalid workflow seed or records_per_individual");double missing=real(get("missing_rate","0"));need(missing>=0&&missing<1,"missing_rate must be in [0,1)");
- std::map<std::string,U> input_identity;for(auto k:{"pedigree","variants","founders","effects"})input_identity[k]=checksum(c.at(k));
+ std::map<std::string,U> input_identity;
+ for(const auto& name:input_names)input_identity[name]=checksum(c.at(name));
  auto pedigree=metadata::ValidatedSampleMetadata::read_fam(c.at("pedigree"));const auto& pop=pedigree.records();U n=pop.size();auto variants=metadata::ValidatedVariantMetadata::read_bim(c.at("variants"));U m=variants.size();need(n>0&&m>0,"empty simulation domain");
  U ng=c.count("genotyped")?count(c.at("genotyped")):n,np=c.count("phenotyped")?count(c.at("phenotyped")):n;need(ng>0&&ng<=n&&np>0&&np<=n,"selection count out of range");
+ const bool serial = c.count("serial_residual_type") != 0;
+ need(serial == (c.count("serial_residual_parameter") != 0) &&
+      (serial || !c.count("serial_residual_positions")), "incomplete serial residual settings");
  long double bytes=16.L*((n+63)/64)*m+16.L*q*n+16.L*q*m+16.L*ng*std::min<U>(m,128)+256.L*n;
+ if (serial) bytes += 40.L*visits + 8.L*q;
  const bool has_environment = c.count("individual_environment_covariance") != 0;
  if (has_environment) bytes += 8.L*q*n + 16.L*q*q;
+ const bool has_dominance = c.count("dominance_covariance") != 0;
+ need(has_dominance || !c.count("dominance_ridge"),"dominance_ridge requires dominance_covariance");
+ if (has_dominance) bytes += 8.L*q*n + 16.L*q*q + 24.L*q + 8.L*m;
+ if (phased) {
+  const U breeds=words(c.at("ancestry_labels")).size();
+  need(breeds>=2 && breeds<=255,"ancestry bytes require 2..255 labels");
+  const long double width=static_cast<long double>(breeds)*q;
+  bytes += 2.L*n*m + 8.L*breeds*(static_cast<long double>(n)+m)
+           + 32.L*width*width + 32.L*m + ng;
+  if (c.count("ancestry_lap_covariance")) bytes += 8.L*n*q;
+ }
  need(bytes<=budget,"simulation working-memory admission exceeds maximum_memory_bytes");need(n<=std::numeric_limits<std::size_t>::max()/q&&m<=std::numeric_limits<std::size_t>::max()/q,"simulation extent overflow");
+ V visit_positions, transition, innovation;
+ std::string serial_type;
+ double serial_parameter = 0.;
+ if (serial) {
+  serial_type = c.at("serial_residual_type");
+  serial_parameter = real(c.at("serial_residual_parameter"));
+  const bool ar1 = serial_type == "ar1";
+  need(ar1 ? std::abs(serial_parameter)<1. : serial_type=="exponential" && serial_parameter>0.,
+       "invalid AR1 correlation or exponential rate");
+  if (c.count("serial_residual_positions")) {
+   for (const auto& value : words(c.at("serial_residual_positions")))
+    visit_positions.push_back(real(value));
+   need(visit_positions.size()==visits,"serial positions must match the record count");
+  } else {
+   visit_positions.resize(visits);
+   std::iota(visit_positions.begin(),visit_positions.end(),1.);
+  }
+  transition.assign(visits,0.);
+  innovation.assign(visits,1.);
+  for (U v=0;v<visits;++v) {
+   const double position=visit_positions[v];
+   need(!ar1 || (std::abs(position)<=9007199254740991. && std::floor(position)==position),
+        "AR1 positions must be exactly representable integers");
+   if (v==0) continue;
+   const double gap=position-visit_positions[v-1];
+   need(gap>0. && std::isfinite(gap),"serial positions must increase");
+   if (ar1) {
+    transition[v]=std::pow(std::abs(serial_parameter),gap);
+    if (serial_parameter<0. && std::abs(std::fmod(position,2.)) !=
+        std::abs(std::fmod(visit_positions[v-1],2.)))
+     transition[v]=-transition[v];
+   } else transition[v]=std::exp(-serial_parameter*gap);
+   innovation[v]=std::sqrt((1.-transition[v])*(1.+transition[v]));
+   need(innovation[v]>0.,"serial gap is too small to resolve its innovation");
+  }
+ }
  V covariance(q*q,0);for(U t=0;t<q;++t)covariance[t*q+t]=1;
  if(c.count("residual_covariance")){auto w=words(c.at("residual_covariance"));need(w.size()==q*q,"residual covariance extent");for(U i=0;i<w.size();++i)covariance[i]=real(w[i]);}V L=factor(covariance,q);
  V environment_covariance;
@@ -800,10 +1085,74 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  for(U j=0;j<m;++j){const auto&v=variants.records()[j];id(v.marker_id);need(marker_ids.insert(v.marker_id).second,"duplicate marker");need(v.chromosome==chromosome,"initial workflow supports one chromosome");positions[j]=v.genetic_distance_cm*.01;need(j==0||positions[j]>=positions[j-1],"map must be nondecreasing");}
  PhasedHaplotypeMatrix h1(n,m),h2(n,m);std::set<U> supplied;std::ifstream founders(c.at("founders"));need(bool(founders),"cannot read founder phases");std::string animal,a,b;
  while(founders>>animal){need(bool(founders>>a>>b),"truncated founder phase row");need(index.count(animal),"unknown founder");U i=index.at(animal);need(sire[i]==n&&supplied.insert(i).second&&a.size()==m&&b.size()==m,"invalid founder phase row");for(U j=0;j<m;++j){need((a[j]=='0'||a[j]=='1')&&(b[j]=='0'||b[j]=='1'),"founder phases must be 0/1");h1.set_allele(i,j,a[j]-'0');h2.set_allele(i,j,b[j]-'0');}}need(founders.eof(),"truncated founder phases");for(U i=0;i<n;++i)if(sire[i]==n)need(supplied.count(i),"founder phases missing");
- for(U i=0;i<n;++i)if(sire[i]!=n){for(int side=1;side<=2;++side){auto e=meiosis::draw_events_raw(positions.data(),m,seed,breeding::hash(pop[i].individual_id),breeding::hash(chromosome),side);std::vector<U> boundaries;for(double at:e.crossovers)boundaries.push_back(std::lower_bound(positions.begin(),positions.end(),at)-positions.begin());(side==1?h1:h2).make_gamete(i,h1,h2,side==1?sire[i]:dam[i],e.starting_haplotype-1,boundaries.data(),boundaries.size());}}
+ std::unique_ptr<MarkerAncestry> ancestry;
+ if (phased) ancestry=std::make_unique<MarkerAncestry>(c,index,sire,m,q);
+ for(U i=0;i<n;++i) {
+  if(sire[i]==n) continue;
+  if(ancestry) ancestry->ancestry_fraction(i,sire[i],dam[i]);
+  for(int side=1;side<=2;++side) {
+   auto events=meiosis::draw_events_raw(positions.data(),m,seed,breeding::hash(pop[i].individual_id),breeding::hash(chromosome),side);
+   std::vector<U> boundaries;
+   for(double at:events.crossovers)
+    boundaries.push_back(std::lower_bound(positions.begin(),positions.end(),at)-positions.begin());
+   const U parent=side==1?sire[i]:dam[i];
+   (side==1?h1:h2).make_gamete(i,h1,h2,parent,events.starting_haplotype-1,
+                               boundaries.empty()?nullptr:boundaries.data(),boundaries.size());
+   if(ancestry) ancestry->transmit(i,parent,side-1,events.starting_haplotype-1,boundaries);
+  }
+ }
+ V genetic;
+ if(ancestry) genetic=ancestry->values(h1,h2,variants,traits,seed);
+ else {
  V effects(m*q);std::ifstream ef(c.at("effects"));need(bool(ef),"cannot read marker effects");for(U j=0;j<m;++j){std::string name;ef>>name;need(bool(ef)&&name==variants.records()[j].marker_id,"marker effect order mismatch");for(U t=0;t<q;++t){ef>>effects[j+t*m];need(bool(ef)&&std::isfinite(effects[j+t*m]),"nonfinite/absent marker effect");}}ef>>std::ws;need(ef.eof(),"extra marker effects");
- V centers(m,0),genetic(n*q,0);U founder_count=supplied.size();for(U j=0;j<m;++j){for(U i:supplied)centers[j]+=h1.allele(i,j)+h2.allele(i,j);centers[j]/=founder_count;for(U i=0;i<n;++i)for(U t=0;t<q;++t)genetic[i+t*n]+=(h1.allele(i,j)+h2.allele(i,j)-centers[j])*effects[j+t*m];}
+ V centers(m,0);genetic.assign(n*q,0.);U founder_count=supplied.size();for(U j=0;j<m;++j){for(U i:supplied)centers[j]+=h1.allele(i,j)+h2.allele(i,j);centers[j]/=founder_count;for(U i=0;i<n;++i)for(U t=0;t<q;++t)genetic[i+t*n]+=(h1.allele(i,j)+h2.allele(i,j)-centers[j])*effects[j+t*m];}
+ }
  auto selected=sample(pop,ng,seed+1),observed=sample(pop,np,seed+2);std::sort(selected.begin(),selected.end());
+ V dominance, dominance_covariance;
+ const double dominance_ridge=real(get("dominance_ridge","0"));
+ need(dominance_ridge>=0.,"dominance_ridge must be nonnegative");
+ if (has_dominance) {
+  const auto entries=words(c.at("dominance_covariance"));
+  need(entries.size()==q*q,"dominance covariance extent");
+  for (const auto& entry:entries) dominance_covariance.push_back(real(entry));
+  const auto lower=factor(dominance_covariance,q);
+  V frequencies(m,0.);
+  double normalization=0.;
+  for (U j=0;j<m;++j) {
+   for (U i:selected) frequencies[j]+=h1.allele(i,j)+h2.allele(i,j);
+   frequencies[j]/=2.*static_cast<double>(ng);
+   const double h=2.*frequencies[j]*(1.-frequencies[j]);
+   normalization+=h*h;
+  }
+  need(normalization>0. && std::isfinite(normalization),"no polymorphic dominance normalization");
+  const double marker_scale=1./std::sqrt(normalization);
+  dominance.assign(n*q,0.);
+  V weights(q), draw(q);
+  for (U j=0;j<m;++j) {
+   const double p=frequencies[j], h=2.*p*(1.-p);
+   if (h==0.) continue;
+   const auto& marker_id=variants.records()[j].marker_id;
+   for (U k=0;k<q;++k) draw[k]=breeding::stream(seed,marker_id,traits[k],"marker_dominance").normal();
+   for (U t=0;t<q;++t) {
+    weights[t]=0.;
+    for (U k=0;k<q;++k) weights[t]+=lower[t+k*q]*draw[k]*marker_scale;
+   }
+   for (U i=0;i<n;++i) {
+    const auto dosage=h1.allele(i,j)+h2.allele(i,j);
+    const double coded=dosage==0 ? -2.*p*p : dosage==1 ? h : -2.*(1.-p)*(1.-p);
+    for (U t=0;t<q;++t) dominance[i+t*n]+=coded*weights[t];
+   }
+  }
+  if (dominance_ridge>0.) {
+   const double ridge_scale=std::sqrt(dominance_ridge);
+   for (U i=0;i<n;++i) {
+    for (U k=0;k<q;++k)
+     draw[k]=breeding::stream(seed,pop[i].individual_id,traits[k],"marker_dominance_ridge").normal();
+    for (U t=0;t<q;++t) for (U k=0;k<q;++k)
+     dominance[i+t*n]+=ridge_scale*lower[t+k*q]*draw[k];
+   }
+  }
+ }
  fs::path out=fs::absolute(destination).lexically_normal(),stage=out.string()+".staging";need(!fs::exists(out)&&!fs::exists(stage),"preserve existing simulation output/staging directory");need(fs::is_directory(out.parent_path()),"simulation output parent must exist");fs::create_directory(stage);
  if(c.count("export_truth_phases")) {
   need(c.at("export_truth_phases")=="0" || c.at("export_truth_phases")=="1","invalid export_truth_phases");
@@ -817,6 +1166,8 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  PhasedBedSink sink((stage/"genotypes.bed").string(),ng,false,128);
  for(U first=0;first<m;first+=128){U width=std::min<U>(128,m-first);PhasedHaplotypeMatrix a(ng,width),b(ng,width);for(U j=0;j<width;++j)for(U k=0;k<ng;++k){a.set_allele(k,j,h1.allele(selected[k],first+j));b.set_allele(k,j,h2.allele(selected[k],first+j));}sink.append(a,b);}sink.finalize();(void)variants.write_bim((stage/"genotypes.bim").string(),false);
  std::vector<metadata::SimulationSampleMetadata> chosen;for(U i:selected)chosen.push_back(pop[i]);(void)metadata::ValidatedSampleMetadata(chosen,true).write_fam((stage/"genotypes.fam").string(),false);
+ const auto phased_files = ancestry ? ancestry->write(stage,h1,h2,variants,pop,selected,traits)
+                                    : std::vector<std::string>{};
  auto ped=output(stage/"pedigree.csv");ped<<"animal,sire,dam\n";for(const auto&p:pop)ped<<p.individual_id<<','<<p.paternal_id<<','<<p.maternal_id<<'\n';ped.close();need(bool(ped),"pedigree write failed");
  auto truth=output(stage/"true_breeding_values.csv");truth<<"animal,trait,true_breeding_value\n";for(U i=0;i<n;++i)for(U t=0;t<q;++t)truth<<pop[i].individual_id<<','<<traits[t]<<','<<genetic[i+t*n]<<'\n';truth.close();need(bool(truth),"truth write failed");
  V environment;
@@ -837,15 +1188,26 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
   individual_truth.close();
   need(bool(individual_truth),"individual environment truth write failed");
  }
+ if (has_dominance) {
+  auto file=output(stage/"true_dominance.csv");
+  file<<"animal,trait,true_dominance\n";
+  for (U i=0;i<n;++i) for (U t=0;t<q;++t)
+   file<<pop[i].individual_id<<','<<traits[t]<<','<<dominance[i+t*n]<<'\n';
+  file.close();need(bool(file),"dominance truth write failed");
+ }
  auto values=output(stage/"phenotypes.csv"),record=output(stage/"record_truth.csv");
  values << "record_id,animal";
+ if (serial) values << ",time";
  for (const auto& trait : traits) values << ',' << trait;
  values << '\n';
  record << "record_id,animal,trait,genetic";
  if (has_environment) record << ",individual_environment";
+ if (has_dominance) record << ",dominance";
  record << ",residual,phenotype,observed\n";
  U blocks=0,scalars=0;
+ V serial_state(serial ? q : 0);
  for (U i : observed) {
+  std::fill(serial_state.begin(),serial_state.end(),0.);
   for (U visit=0;visit<visits;++visit) {
    const auto unit=pop[i].individual_id+":"+std::to_string(visit+1);
    std::vector<bool> keep(q);
@@ -857,17 +1219,26 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
      residual[t]+=L[t+j*q]*noise.normal();
     }
    }
+   if (serial) {
+    for (U t=0;t<q;++t) {
+     serial_state[t]=transition[visit]*serial_state[t]+innovation[visit]*residual[t];
+     residual[t]=serial_state[t];
+    }
+   }
    const bool any=std::any_of(keep.begin(),keep.end(),[](bool x){return x;});
    if (any) {
     values << unit << ',' << pop[i].individual_id;
+    if (serial) values << ',' << visit_positions[visit];
     ++blocks;
    }
    for (U t=0;t<q;++t) {
     double y=genetic[i+t*n]+residual[t];
     if (has_environment) y+=environment[i+t*n];
+    if (has_dominance) y+=dominance[i+t*n];
     need(std::isfinite(y),"nonfinite phenotype");
     record << unit << ',' << pop[i].individual_id << ',' << traits[t] << ',' << genetic[i+t*n];
     if (has_environment) record << ',' << environment[i+t*n];
+    if (has_dominance) record << ',' << dominance[i+t*n];
     record << ',' << residual[t] << ',' << y << ',' << (keep[t]?1:0) << '\n';
     if (any) {
      values << ',';
@@ -888,11 +1259,43 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
   }
   settings << ']';
  }
+ if (has_dominance) {
+  settings << ",\n  \"dominance_covariance_row_major\": [";
+  for (U i=0;i<q*q;++i) {
+   if (i) settings << ',';
+   settings << dominance_covariance[i];
+  }
+  settings << "],\n  \"dominance_ridge\": " << dominance_ridge;
+ }
+ if (serial) {
+  settings << ",\n  \"serial_residual\": {\"type\": " << std::quoted(serial_type)
+           << ", \"parameter\": " << serial_parameter << ", \"positions\": [";
+  for (U v=0;v<visits;++v) {
+   if (v) settings << ',';
+   settings << visit_positions[v];
+  }
+  settings << "]}";
+ }
+ if (ancestry) {
+  settings << ",\n  \"ancestries\": [";
+  for (U b=0;b<ancestry->labels.size();++b) {
+   if (b) settings << ',';
+   settings << std::quoted(ancestry->labels[b]);
+  }
+  settings << ']';
+  if (!ancestry->lap_truth.empty())
+   settings << ",\n  \"reference_ancestry\": " << std::quoted(ancestry->labels[ancestry->reference]);
+ }
  settings<<"\n}\n";settings.close();need(bool(settings),"settings write failed");
- auto manifest=output(stage/"simulation.json");manifest<<"{\n  \"format\": \"gsim.simulation/v1\",\n  \"seed\": "<<seed<<",\n  \"animals\": "<<n<<",\n  \"genotyped\": "<<ng<<",\n  \"markers\": "<<m<<",\n  \"traits\": "<<q<<",\n  \"observation_units\": "<<blocks<<",\n  \"observed_scalars\": "<<scalars<<",\n  \"records_per_individual\": "<<visits<<",\n  \"visits\": "<<visits<<",\n  \"missing_rate\": "<<missing<<",\n  \"maximum_memory_bytes\": "<<budget<<",\n  \"rng\": \"existing identity-keyed SplitMix64 streams and meiosis event sampler\",\n  \"qualification\": \"Frozen pedigree/founder/effect workload; correlated Gaussian residuals. Marker-derived truth, not an exact Gaussian H draw or variance-recovery qualification.\",\n  \"files_fnv1a64\": {";
+ auto manifest=output(stage/"simulation.json");manifest<<"{\n  \"format\": \"gsim.simulation/v1\",\n  \"seed\": "<<seed<<",\n  \"animals\": "<<n<<",\n  \"genotyped\": "<<ng<<",\n  \"markers\": "<<m<<",\n  \"traits\": "<<q<<",\n  \"observation_units\": "<<blocks<<",\n  \"observed_scalars\": "<<scalars<<",\n  \"records_per_individual\": "<<visits<<",\n  \"visits\": "<<visits<<",\n  \"missing_rate\": "<<missing<<",\n  \"maximum_memory_bytes\": "<<budget<<",\n  \"rng\": \"existing identity-keyed SplitMix64 streams and meiosis event sampler\",\n  \"qualification\": \""<<(phased ? "Seeded ancestry-specific marker and optional LAP effects from transmitted phases." : "Frozen pedigree/founder/effect workload; correlated Gaussian residuals.")<<" Marker-derived truth, not an exact Gaussian H draw or variance-recovery qualification.\",\n  \"files_fnv1a64\": {";
  bool first=true;for(auto name:{"genotypes.bed","genotypes.bim","genotypes.fam","pedigree.csv","true_breeding_values.csv","phenotypes.csv","record_truth.csv","effective_settings.json"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(name)<<": "<<std::quoted(std::to_string(checksum(stage/name)));}if (has_environment)
   manifest << ",\n    \"true_individual_environment.csv\": "
            << std::quoted(std::to_string(checksum(stage/"true_individual_environment.csv")));
- manifest<<"\n  },\n  \"inputs_fnv1a64\": {";first=true;for(auto k:{"pedigree","variants","founders","effects"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(k)<<": "<<std::quoted(std::to_string(checksum(c.at(k))));}manifest<<"\n  }\n}\n";manifest.close();need(bool(manifest),"manifest write failed");for(auto k:{"pedigree","variants","founders","effects"})need(input_identity.at(k)==checksum(c.at(k)),"simulation input changed during reading");fs::rename(stage,out);
+ if (has_dominance)
+  manifest << ",\n    \"true_dominance.csv\": "
+           << std::quoted(std::to_string(checksum(stage/"true_dominance.csv")));
+ for (const auto& name : phased_files)
+  manifest << ",\n    " << std::quoted(name) << ": " << std::quoted(std::to_string(checksum(stage/name)));
+ manifest<<"\n  },\n  \"inputs_fnv1a64\": {";first=true;for(const auto& k:input_names){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(k)<<": "<<std::quoted(std::to_string(checksum(c.at(k))));}manifest<<"\n  }\n}\n";manifest.close();need(bool(manifest),"manifest write failed");for(const auto& k:input_names)need(input_identity.at(k)==checksum(c.at(k)),"simulation input changed during reading");publish_simulation(stage,out);
 }
 }

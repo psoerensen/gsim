@@ -48,3 +48,46 @@ test_that("prepared Gaussian simulation shares deterministic draws and checks", 
   recipe$maximum_memory_bytes <- NULL; binary("K.bin", NaN)
   expect_error(gsim_simulate(recipe, file.path(root, "nonfinite"), root), "nonfinite")
 })
+
+test_that("marker dominance is reproducible and leaves additive and residual truth intact", {
+  root <- tempfile("gsim-dominance-")
+  dir.create(root)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  write_lf <- function(lines, path) {
+    stream <- file(path, "wb")
+    on.exit(close(stream))
+    writeLines(lines, stream)
+  }
+  write_lf(c("F\ta\t0\t0\t1\t-9", "F\tb\t0\t0\t2\t-9",
+               "F\tc\ta\tb\t1\t-9", "F\td\ta\tb\t2\t-9"),
+             file.path(root, "pedigree.fam"))
+  write_lf(c("1\tm1\t0\t1000\tA\tG", "1\tm2\t1\t2000\tA\tG",
+               "1\tm3\t2\t3000\tA\tG"), file.path(root, "variants.bim"))
+  write_lf(c("a 010 111", "b 001 100"), file.path(root, "founders.txt"))
+  write_lf(c("m1 .2 .1", "m2 .3 -.1", "m3 -.2 .1"), file.path(root, "effects.txt"))
+  recipe <- list(schema = "gsim.simulation/v1", traits = c("t1", "t2"),
+    inputs = list(pedigree = "pedigree.fam", variants = "variants.bim",
+                  founders = "founders.txt", effects = "effects.txt"),
+    seed = 814, records_per_individual = 2L)
+  set.seed(20); before <- .Random.seed
+  gsim_simulate(recipe, file.path(root, "baseline"), root)
+  recipe$dominance_covariance <- matrix(c(.4, .1, .1, .5), 2)
+  recipe$dominance_ridge <- .05
+  gsim_simulate(recipe, file.path(root, "dominance"), root)
+  gsim_simulate(recipe, file.path(root, "replay"), root)
+  expect_identical(before, .Random.seed)
+  read <- function(folder, file) read.csv(file.path(root, folder, file))
+  a <- read("baseline", "record_truth.csv")
+  b <- read("dominance", "record_truth.csv")
+  expect_equal(b$phenotype - a$phenotype, b$dominance, tolerance = 1e-14)
+  expect_true(any(abs(b$dominance) > .01))
+  expect_identical(b[names(a)[names(a) != "phenotype"]], a[names(a) != "phenotype"])
+  truth <- read("dominance", "true_dominance.csv")
+  expect_identical(truth, read("replay", "true_dominance.csv"))
+  expect_equal(b$dominance, truth$true_dominance[match(paste(b$animal, b$trait),
+    paste(truth$animal, truth$trait))])
+  expect_identical(read("baseline", "true_breeding_values.csv"),
+                   read("dominance", "true_breeding_values.csv"))
+  recipe$dominance_covariance <- NULL
+  expect_error(gsim_simulate(recipe, file.path(root, "bad"), root), "requires dominance_covariance")
+})

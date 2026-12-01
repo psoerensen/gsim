@@ -28,8 +28,9 @@ The workspace allowance is an estimated RAM admission limit, not an output disk-
 limit or a process RSS cap; it does not reserve 4 GiB. Set it explicitly to suit
 the job allocation. `visits` remains a compatibility alias for `records_per_individual`;
 supplying both is an error, even when equal. Records are recording opportunities
-before missingness, not a time/correlation or longitudinal-model specification.
-Effective settings report records_per_individual and retain visits for old readers. R exact integers are limited
+before missingness. The optional serial declaration supplies explicit visit
+times and residual correlation. Effective settings report records_per_individual
+and retain visits for old readers. R exact integers are limited
 to 2^53-1; the core seed reserves offsets below that limit.
 
 The workflow reuses the existing identity-keyed SplitMix64 streams, meiosis event
@@ -48,6 +49,44 @@ breeding-value truth and adds an `individual_environment` column to
 `record_truth.csv` when this covariance is supplied. The R interface accepts
 the same option as a numeric matrix. Existing recipes preserve their output
 and random streams when the option is omitted.
+
+Marker recipes can also declare a positive-definite `dominance_covariance`
+and an optional nonnegative `dominance_ridge`. The dominance draw uses
+genotyped-sample allele frequencies and the same dosage coding and
+normalization as the GeneSuite dominance relationship. The ridge adds an
+independent per-animal draw with covariance proportional to the same trait
+matrix. The simulator writes `true_dominance.csv` and a separate dominance
+column in `record_truth.csv`. The additive breeding values remain separate.
+The standalone and R interfaces use the same native implementation.
+
+### Serial residuals in marker recipes
+
+The standalone marker YAML accepts a `serial_residual` mapping with
+`type: ar1` and `correlation`, or `type: exponential` and `rate`.
+Optional `positions` lists one increasing position per recording opportunity.
+AR(1) expects integer positions. The default positions are consecutive
+integers starting at one. `residual_covariance` supplies the trait covariance
+at one visit. The latent residual advances through wholly missing visits,
+and `phenotypes.csv` includes the actual `time` column.
+
+### Phased ancestry in marker recipes
+
+In the standalone marker YAML, supply `inputs.founder_ancestries` in place of
+`inputs.effects`. Its rows give one founder ID and ancestry label. Supply
+`ancestry.labels` and a physical per-marker `ancestry.snp_covariance` in
+ancestry-major trait order. Optional `ancestry.lap` declares
+`reference_ancestry` and a covariance in non-reference ancestry-major trait
+order. Marker and LAP effects are drawn in separate native streams. Ancestry
+follows the same crossover events as the alleles.
+
+The phased outputs are `genotypes.hap`, `phase_samples.csv`,
+`phase_markers.csv`, `ancestry_h1.bin`, `ancestry_h2.bin` and
+`ancestry_frequencies.csv`. The two raw files store marker-major ancestry bytes
+in the declared label order, with the same samples as the BED and HAP files.
+`founder_ancestries.csv` and `ancestry_fractions.csv` supply the founder labels
+and pedigree fractions. Genetic truth includes LAP when requested, with a
+separate contribution in `true_lap_values.csv`. The configurable simulation
+memory allowance includes the two origin buffers.
 
 CSV/JSON outputs are directly readable from R/Python, with true genetic values
 separated from observed phenotype records. effective_settings.json records
