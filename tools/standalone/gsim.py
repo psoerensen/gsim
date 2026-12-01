@@ -15,7 +15,7 @@ Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,mapping)
 def marker_free_wire(doc):
  allowed={'schema','output','relationship','animals','herd_size','generations',
           'traits','seed','phenotyped','records_per_individual','missing_rate',
-          'maximum_memory_bytes','covariances'}
+          'maximum_memory_bytes','covariances','serial_residual','residual_structure','weighted_incidence','environment_pair_correlation','observation_precision','regression','pedigree_base','spatial','external_relationship','grouped_residuals'}
  required={'relationship','animals','traits','covariances'}
  if set(doc)-allowed or required-set(doc):
   raise ValueError('invalid marker-free settings or missing relationship, animals, traits or covariances')
@@ -26,7 +26,14 @@ def marker_free_wire(doc):
  traits=doc['traits']
  if (not isinstance(traits,list) or not 1<=len(traits)<=64 or
      any(not isinstance(t,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',t) or
-         t in ('0','animal','record_id','cohort','visit') for t in traits) or
+         t in ('0','animal','record_id','cohort','visit') or
+         ('weighted_incidence' in doc and t in ('contributor','contribution')) or
+         ('observation_precision' in doc and
+          (t=='measurement_scale' or t in {'precision_'+trait for trait in traits if isinstance(trait,str)}))
+         or ('regression' in doc and t in ('period','site_visit'))
+         or ('spatial' in doc and t in ('trial','field','row','column'))
+         or ('grouped_residuals' in doc and t=='site')
+         for t in traits) or
      len(set(traits))!=len(traits)):
   raise ValueError('traits must contain 1..64 distinct non-reserved identifiers')
  controls={'relationship':doc['relationship'],'traits':' '.join(traits)}
@@ -42,10 +49,142 @@ def marker_free_wire(doc):
    raise ValueError('missing_rate must be in [0,1)')
   controls['missing_rate']=format(missing,'.17g')
  covariance=doc['covariances']
- if not isinstance(covariance,dict) or set(covariance)!={'genetic','residual'}:
-  raise ValueError('covariances must contain genetic and residual matrices')
+ required={'genetic'} if {'spatial','grouped_residuals'} & set(doc) else {'genetic','residual'}
+ if (not isinstance(covariance,dict) or
+     not required <= set(covariance) <= required | {'individual_environment','site_visit'}):
+  raise ValueError('missing or unexpected marker-free covariance blocks')
+ if 'serial_residual' in doc:
+  serial=doc['serial_residual']
+  if not isinstance(serial,dict):
+   raise ValueError('serial_residual must declare a type and its parameter')
+  kind=serial.get('type')
+  parameter={'ar1':'correlation','exponential':'rate'}.get(kind) if isinstance(kind,str) else None
+  if parameter is None or set(serial)!={'type',parameter}:
+   raise ValueError('serial_residual requires ar1 with correlation or exponential with rate')
+  value=serial[parameter]
+  if type(value) not in (int,float) or not math.isfinite(value):
+   raise ValueError('serial_residual parameter must be finite numeric')
+  controls['serial_residual_type']=kind
+  controls['serial_residual_parameter']=format(value,'.17g')
+ if 'environment_pair_correlation' in doc:
+  value=doc['environment_pair_correlation']
+  if (type(value) not in (int,float) or not -1<value<1 or
+      doc['relationship']!='pedigree' or 'individual_environment' not in covariance):
+   raise ValueError('environment_pair_correlation must lie inside (-1,1) and requires a pedigree and individual_environment')
+  controls['environment_pair_correlation']=format(value,'.17g')
+ if 'weighted_incidence' in doc:
+  incidence=doc['weighted_incidence']
+  if not isinstance(incidence,dict) or set(incidence)!={'primary_weight','contributor_weights'}:
+   raise ValueError('weighted_incidence requires primary_weight and contributor_weights')
+  weights=incidence['contributor_weights']
+  if not isinstance(weights,list) or len(weights)!=doc.get('records_per_individual',2):
+   raise ValueError('weighted_incidence requires one contributor weight per visit')
+  values=[incidence['primary_weight'],*weights]
+  if any(type(value) not in (int,float) or not math.isfinite(value) for value in values):
+   raise ValueError('incidence weights must be finite numeric')
+  controls['incidence_weights']=' '.join(format(value,'.17g') for value in values)
+ if 'observation_precision' in doc:
+  precision=doc['observation_precision']
+  if (not isinstance(precision,dict) or
+      set(precision)!={'weight_range','measurement_scale_range','measurement_loadings'}):
+   raise ValueError('observation_precision requires weight_range, measurement_scale_range and measurement_loadings')
+  for key,extent in (('weight_range',2),('measurement_scale_range',2),('measurement_loadings',len(traits))):
+   values=precision[key]
+   if (not isinstance(values,list) or len(values)!=extent or
+       any(type(value) not in (int,float) or not math.isfinite(value) for value in values)):
+    raise ValueError(f'{key} requires {extent} finite numeric values')
+   controls[key]=' '.join(format(value,'.17g') for value in values)
+  if {'serial_residual','residual_structure'} & set(doc):
+   raise ValueError('observation_precision requires independent visits')
+ coefficients=1
+ if 'regression' in doc:
+  regression=doc['regression']
+  required={'family','degree','center','scale','periods','environment_scope'}
+  if not isinstance(regression,dict) or set(regression)!=required:
+   raise ValueError('regression requires family, degree, center, scale, periods and environment_scope')
+  if (regression['family'] not in ('power','legendre') or type(regression['degree']) is not int or
+      not 1<=regression['degree']<=4 or type(regression['periods']) is not int or
+      not 1<=regression['periods']<=doc.get('records_per_individual',2) or
+      regression['environment_scope'] not in ('animal','animal_period')):
+   raise ValueError('invalid regression family, degree, periods or environment_scope')
+  if (any(type(regression[k]) not in (int,float) or not math.isfinite(regression[k]) for k in ('center','scale'))
+      or regression['scale']<=0):
+   raise ValueError('regression requires finite center and positive scale')
+  if 'environment_pair_correlation' in doc:
+   raise ValueError('regression does not combine with paired environment')
+  coefficients=1+regression['degree']
+  for key,value in regression.items():
+   controls['regression_'+key]=value if isinstance(value,str) else format(value,'.17g')
+ elif 'site_visit' in covariance:
+  raise ValueError('site_visit covariance requires regression')
+ if 'pedigree_base' in doc:
+  base=doc['pedigree_base']
+  if (doc['relationship']!='pedigree' or coefficients!=1 or not isinstance(base,dict) or not base or
+      set(base)-{'group_mode','group_covariance','group_contrast','gamma'}):
+   raise ValueError('pedigree_base requires pedigree with constant trait effects and recognized base settings')
+  mode=base.get('group_mode','none')
+  if mode not in ('none','fixed','phantom','random'):
+   raise ValueError('group_mode must be fixed, phantom or random when supplied')
+  if ('group_covariance' in base)!=(mode=='random') or ('group_contrast' in base)!=(mode in ('fixed','phantom')):
+   raise ValueError('group settings require group covariance for random groups or a fixed G2 contrast')
+  if mode=='none' and 'gamma' not in base:
+   raise ValueError('pedigree_base requires groups or gamma')
+  controls['base_group_mode']=mode
+  for key,dimension in (('gamma',2),('group_covariance',len(traits))):
+   if key in base:
+    matrix=base[key]
+    if (not isinstance(matrix,list) or len(matrix)!=dimension or
+        any(not isinstance(row,list) or len(row)!=dimension for row in matrix) or
+        any(type(value) not in (int,float) or not math.isfinite(value) for row in matrix for value in row)):
+     raise ValueError(f'{key} requires a finite {dimension} by {dimension} covariance')
+    controls['base_'+key]=' '.join(format(value,'.17g') for row in matrix for value in row)
+  if 'group_contrast' in base:
+   values=base['group_contrast']
+   if (not isinstance(values,list) or len(values)!=len(traits) or
+       any(type(value) not in (int,float) or not math.isfinite(value) for value in values)):
+    raise ValueError('group_contrast requires a finite mean per trait')
+   controls['base_group_contrast']=' '.join(format(value,'.17g') for value in values)
+ if 'spatial' in doc:
+  spatial=doc['spatial']
+  if (not isinstance(spatial,dict) or set(spatial)!={'rows','columns','trials'} or
+      any(type(spatial[key]) is not int or spatial[key]<2 for key in ('rows','columns')) or
+      not isinstance(spatial['trials'],list) or not spatial['trials'] or
+      len(spatial['trials'])!=doc.get('records_per_individual',2)):
+   raise ValueError('spatial requires rows, columns, and one trial specification per visit')
+  if (doc['relationship']!='pedigree' or len(traits)!=1 or spatial['rows']*spatial['columns']!=doc.get('herd_size') or
+      {'serial_residual','residual_structure','observation_precision','regression'} & set(doc)):
+   raise ValueError('spatial requires one trait and a pedigree herd with one animal per plot')
+  parameters=('variance','nugget','row_correlation','column_correlation')
+  rows=[]
+  for trial in spatial['trials']:
+   if (not isinstance(trial,dict) or set(trial)!=set(parameters) or
+       any(type(value) not in (int,float) or not math.isfinite(value) for value in trial.values())):
+    raise ValueError('spatial trial requires finite variance, nugget and row and column correlations')
+   rows.extend(trial[key] for key in parameters)
+  controls['spatial_rows']=str(spatial['rows'])
+  controls['spatial_columns']=str(spatial['columns'])
+  controls['spatial_trials']=' '.join(format(value,'.17g') for value in rows)
+ if 'external_relationship' in doc:
+  if doc['external_relationship'] is not True or doc['relationship']!='pedigree':
+   raise ValueError('external_relationship: true exports the simulated pedigree relationship')
+  controls['external_relationship']='1'
+ if 'grouped_residuals' in doc:
+  grouped=doc['grouped_residuals']
+  if (not isinstance(grouped,dict) or set(grouped)!={'S1','S2'} or
+      {'serial_residual','residual_structure','observation_precision','spatial'} & set(doc)):
+   raise ValueError('grouped_residuals requires S1 and S2 covariance blocks and independent visits')
+  covariance={**covariance,'residual_S1':grouped['S1'],'residual_S2':grouped['S2']}
+ block=doc.get('residual_structure')
+ if 'residual_structure' in doc:
+  if block!='supplied_blocks' or 'serial_residual' in doc:
+   raise ValueError('residual_structure must be supplied_blocks and cannot be combined with serial_residual')
+  controls['residual_structure']=block
  for name,matrix in covariance.items():
-  q=len(traits)
+  q=len(traits)*(coefficients if name in ('genetic','individual_environment') else 1)
+  if block=='supplied_blocks' and name=='residual':
+   q*=doc.get('records_per_individual',2)
+   if not 1<=q<=256:
+    raise ValueError('supplied residual block supports up to 256 visit-by-trait coordinates')
   if (not isinstance(matrix,list) or len(matrix)!=q or
       any(not isinstance(row,list) or len(row)!=q for row in matrix)):
    raise ValueError(f'{name} covariance must be a trait-ordered square matrix')
@@ -55,6 +194,40 @@ def marker_free_wire(doc):
  return 'GSIM_MARKER_FREE 1\n'+''.join(key+' '+json.dumps(value)+'\n' for key,value in controls.items())
 
 
+def crosses_wire(doc):
+ fields={'schema','output','trait','pool1','pool2','specific_variance','residual_variance','records_per_cross','seed'}
+ if set(doc)-fields or fields-{'output','seed'}-set(doc):
+  raise ValueError('invalid cross simulation recipe fields')
+ if 'output' in doc and (not isinstance(doc['output'],str) or not doc['output'].strip()):
+  raise ValueError('output must be a nonempty directory path')
+ trait=doc['trait']
+ if not isinstance(trait,str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',trait) or trait=='0':
+  raise ValueError('invalid cross response trait')
+ controls={'trait':trait}
+ for key in ('pool1','pool2'):
+  pool=doc[key]
+  if (not isinstance(pool,dict) or set(pool)!={'parents','correlation','variance'} or
+      type(pool['parents']) is not int or not 2<=pool['parents']<=64):
+   raise ValueError('each parent pool requires 2..64 parents, correlation and variance')
+  controls[key+'_parents']=str(pool['parents'])
+  for item in ('correlation','variance'):
+   value=pool[item]
+   if type(value) not in (int,float) or not math.isfinite(value):
+    raise ValueError('pool correlations and variances must be finite')
+   controls[key+'_'+item]=format(value,'.17g')
+ for key in ('specific_variance','residual_variance'):
+  value=doc[key]
+  if type(value) not in (int,float) or not math.isfinite(value) or value<=0:
+   raise ValueError('cross variances must be finite and positive')
+  controls[key]=format(value,'.17g')
+ for key in ('records_per_cross','seed'):
+  value=doc.get(key,1)
+  if type(value) is not int or not 0<=value<=2**53-3:
+   raise ValueError('invalid cross seed or record count')
+  controls[key]=str(value)
+ return 'GSIM_CROSSES 1\n'+''.join(key+' '+json.dumps(value)+'\n' for key,value in controls.items())
+
+
 def wire(path):
  path=Path(path).resolve(strict=True);text=path.read_text(encoding='utf-8-sig')
  if any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken,yaml.tokens.TagToken)) for t in yaml.scan(text)):raise ValueError('YAML anchors, aliases and tags are unsupported')
@@ -62,6 +235,8 @@ def wire(path):
  keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','maximum_memory_bytes','export_truth_phases'}
  if isinstance(doc,dict) and doc.get('schema')=='gsim.marker_free/v1':
   return marker_free_wire(doc)
+ if isinstance(doc,dict) and doc.get('schema')=='gsim.crosses/v1':
+  return crosses_wire(doc)
  if isinstance(doc,dict) and doc.get('schema')=='gsim.gaussian_model/v1':
   if set(doc)-{'schema','inputs','seed','maximum_memory_bytes'} or not isinstance(doc.get('inputs'),dict) or set(doc['inputs'])!={'specification'}:raise ValueError('prepared Gaussian recipe requires inputs.specification and optional seed/memory controls')
   value=doc['inputs']['specification']
@@ -119,14 +294,19 @@ def main():
    if candidate.is_file():exe=candidate;break
  if exe is None:raise ValueError('gsim_native not installed; supply --exe or install the standalone build')
  if a.output is None:
-  if not isinstance(document,dict) or document.get('schema')!='gsim.marker_free/v1' or 'output' not in document:
-   p.error('--output is required unless the marker-free YAML declares output')
-  target=(a.recipe.resolve(strict=True).parent/document['output']).resolve()
+  declared = document.get('output') if isinstance(document,dict) else None
+  if not full_gaussian and (not isinstance(document,dict) or document.get('schema') not in ('gsim.marker_free/v1','gsim.crosses/v1')):
+   p.error('--output is required for this simulation schema')
+  if not isinstance(declared,str) or not declared.strip():
+   p.error('--output is required unless the recipe declares a nonempty output directory')
+  target=(a.recipe.resolve(strict=True).parent/declared).resolve()
  else:
   target=a.output.resolve()
  if target.exists():raise ValueError('preserve existing simulation output')
  if full_gaussian:
-  allowed={'schema','model','design_inputs','seed','maximum_memory_bytes','maximum_dimension'}
+  allowed={'schema','model','design_inputs','seed','maximum_memory_bytes','maximum_dimension','output'}
+  if 'output' in document and (not isinstance(document['output'],str) or not document['output'].strip()):
+   raise ValueError('output must be a nonempty directory path')
   text=a.recipe.read_text(encoding='utf-8-sig')
   if any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken,yaml.tokens.TagToken)) for t in yaml.scan(text)):raise ValueError('YAML anchors, aliases and tags are unsupported')
   if set(document)-allowed or not isinstance(document.get('model'),str) or not isinstance(document.get('design_inputs'),dict) or not document['design_inputs']:raise ValueError('invalid Gaussian model simulation recipe')

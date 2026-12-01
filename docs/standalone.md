@@ -88,16 +88,70 @@ herd settings.
 Outputs are `pedigree.csv`, `phenotypes.csv`, `true_breeding_values.csv` and
 `simulation.json`. Phenotypes provide the recording occasion, animal,
 cohort, visit and observed trait values. There are zero markers and zero
-genotyped animals. This standalone mode generates data for additive
-pedigree and independent random-intercept models with independent residual
-occasions. Serial, spatial, regression and supplied-kernel examples require
-additional simulation designs.
+genotyped animals. The defaults generate additive pedigree and independent
+random-intercept models with independent residual occasions.
+
+Optional marker-free settings include:
+
+- `covariances.individual_environment` adds a trait covariance for an
+  independent animal-specific effect shared by all visits.
+- `serial_residual: {type: ar1, correlation: 0.4}` or
+  `serial_residual: {type: exponential, rate: 0.7}` uses stationary serial
+  residuals at visits 1, 2, and onward, with unit spacing. The residual
+  covariance is the marginal trait covariance at one visit. A fully missing
+  visit still advances the latent residual.
+- `residual_structure: supplied_blocks` uses one residual matrix over all
+  visits and traits of each animal, ordered by visit and then trait. The
+  matrix can have up to 256 coordinates and replaces the serial option.
+- `weighted_incidence: {primary_weight: 0.6, contributor_weights: [0.25, 0.4, 0.55]}`
+  adds a second animal from the same pedigree herd to each record. Give
+  one contributor weight per visit. Contributors rotate through the other
+  animals in herd order. The phenotype CSV names the two contributors and
+  gives the record-specific weight. Breeding-value truth remains per animal.
+
+- `environment_pair_correlation` correlates the individual environment
+  between paired animals within each herd. The first and second halves of
+  the herd are paired in order. The simulation also writes
+  `relationship_levels.csv` and `relationship_covariance.csv` for the
+  sparse covariance relationship in the fit.
+
+- `regression` specifies a power or Legendre basis on the generated visit
+  positions, a degree from 1 through 4, center, scale and number of periods.
+  Genetic and environmental covariance order is trait then coefficient.
+  The environment may be shared by an animal or drawn per animal and
+  period. An optional `site_visit` covariance adds an effect shared by
+  animals in a herd at a visit. Curve truth and the prediction grid include
+  unphenotyped animals. The ordinary breeding-value CSV contains the
+  intercept coefficient in this mode.
+- `observation_precision` generates independent precision weights by
+  trait and occasion, plus an independent rank-one measurement-error draw
+  using the declared loadings and scale range.
+- `pedigree_base` simulates fixed, phantom or random founder-group means,
+  metafounders with a two-by-two Gamma, or combined random groups and
+  metafounders. The data include the assignments and the labelled Gamma
+  when applicable.
+- `spatial` assigns each animal in a complete one-trait pedigree herd to one
+  plot per grid. Each visit uses its own row and column correlations, spatial
+  variance and nugget. Different herd grids have independent residuals.
+- `external_relationship: true` exports the generated ordinary pedigree
+  relationship as a labelled dense matrix for the supplied-covariance fit.
+  This option is bounded to 4,096 animals. `grouped_residuals` assigns
+  alternating visits to S1 and S2 with separate trait covariance matrices.
+
+The `gsim.crosses/v1` schema generates all combinations of two parent pools,
+each with a declared AR(1) relationship, and draws general and specific
+combining effects with their model covariance. Supply a response trait,
+`pool1` and `pool2` (parent count, correlation and combining variance),
+`specific_variance`, `residual_variance` and `records_per_cross`.
+The labelled parent relationships, crosses, phenotype table, and component
+truth are written in one dataset.
 
 ## Covariance-matched Gaussian model fixtures
 
 Schema `gsim.gaussian_model/v1` accepts `model`, named `design_inputs`, optional
 `seed` (default 1), `maximum_dimension` (1..1024) and `maximum_memory_bytes`
-(default 4 GiB). The gsuite frontend validates the fitting YAML and uses greml's
+(default 4 GiB). Set optional `output` relative to the simulation recipe to run without an
+explicit `--output` argument. The gsuite frontend validates the fitting YAML and uses greml's
 native prior/residual export; gsim performs the shared Gaussian draws. Fixed
 means are zero. Pedigree, marker/ancestry data, covariates and missingness are
 fixed inputs. REML draws use the declared starting covariance, not fitted values.
