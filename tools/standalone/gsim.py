@@ -232,7 +232,7 @@ def wire(path):
  path=Path(path).resolve(strict=True);text=path.read_text(encoding='utf-8-sig')
  if any(isinstance(t,(yaml.tokens.AnchorToken,yaml.tokens.AliasToken,yaml.tokens.TagToken)) for t in yaml.scan(text)):raise ValueError('YAML anchors, aliases and tags are unsupported')
  doc=yaml.load(text,Loader=Loader)
- keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','maximum_memory_bytes','export_truth_phases'}
+ keys={'schema','inputs','traits','seed','genotyped','phenotyped','records_per_individual','visits','missing_rate','residual_covariance','individual_environment_covariance','maximum_memory_bytes','export_truth_phases','output'}
  if isinstance(doc,dict) and doc.get('schema')=='gsim.marker_free/v1':
   return marker_free_wire(doc)
  if isinstance(doc,dict) and doc.get('schema')=='gsim.crosses/v1':
@@ -251,6 +251,8 @@ def wire(path):
     out+=key+' '+json.dumps(str(value))+'\n'
   return out
  if not isinstance(doc,dict) or set(doc)-keys or doc.get('schema')!='gsim.simulation/v1':raise ValueError('invalid simulation schema or unknown keys')
+ if 'output' in doc and (not isinstance(doc['output'],str) or not doc['output'].strip()):
+  raise ValueError('output must be a nonempty directory path')
  if 'records_per_individual' in doc and 'visits' in doc:raise ValueError('specify records_per_individual or legacy visits, not both')
  inputs=doc.get('inputs');traits=doc.get('traits')
  if not isinstance(inputs,dict) or set(inputs)!={'pedigree','variants','founders','effects'}:raise ValueError('inputs must name pedigree, variants, founders and effects')
@@ -275,11 +277,15 @@ def wire(path):
   v=doc['missing_rate']
   if isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v):raise ValueError('missing_rate must be finite numeric')
   c['missing_rate']=format(v,'.17g')
- if 'residual_covariance' in doc:
-  a=doc['residual_covariance'];q=len(traits)
-  if not isinstance(a,list) or len(a)!=q or any(not isinstance(row,list) or len(row)!=q for row in a):raise ValueError('residual covariance must be a trait-ordered square matrix')
-  if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) for row in a for x in row):raise ValueError('residual covariance must be finite numeric')
-  c['residual_covariance']=' '.join(format(x,'.17g') for row in a for x in row)
+ q=len(traits)
+ for key in ('residual_covariance','individual_environment_covariance'):
+  if key not in doc:continue
+  matrix=doc[key]
+  if not isinstance(matrix,list) or len(matrix)!=q or any(not isinstance(row,list) or len(row)!=q for row in matrix):
+   raise ValueError(key+' must be a trait-ordered square matrix')
+  if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) for row in matrix for x in row):
+   raise ValueError(key+' must be finite numeric')
+  c[key]=' '.join(format(x,'.17g') for row in matrix for x in row)
  return 'GSIM_SIMULATION 1\n'+''.join(k+' '+json.dumps(v,ensure_ascii=False)+'\n' for k,v in c.items())
 def main():
  p=argparse.ArgumentParser(prog='gsim');cmd=p.add_subparsers(dest='command',required=True);x=cmd.add_parser('simulate');x.add_argument('recipe',type=Path);x.add_argument('--output',type=Path);x.add_argument('--exe',type=Path);x.add_argument('--model-driver',type=Path);x.add_argument('--model-preparer',type=Path)
@@ -295,7 +301,7 @@ def main():
  if exe is None:raise ValueError('gsim_native not installed; supply --exe or install the standalone build')
  if a.output is None:
   declared = document.get('output') if isinstance(document,dict) else None
-  if not full_gaussian and (not isinstance(document,dict) or document.get('schema') not in ('gsim.marker_free/v1','gsim.crosses/v1')):
+  if not full_gaussian and (not isinstance(document,dict) or document.get('schema') not in ('gsim.simulation/v1','gsim.marker_free/v1','gsim.crosses/v1')):
    p.error('--output is required for this simulation schema')
   if not isinstance(declared,str) or not declared.strip():
    p.error('--output is required unless the recipe declares a nonempty output directory')

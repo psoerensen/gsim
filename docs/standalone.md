@@ -21,6 +21,9 @@ phenotyped counts (default all), records_per_individual (1), missing_rate (0), r
 traits. Paths resolve beside simulation.yml; R paths resolve beside the explicit
 base_directory. Unknown/duplicate keys, aliases/tags, nonfinite values, invalid
 maps/parentage/dimensions/covariance and insufficient numeric workspace fail.
+The standalone recipe can declare an `output` directory relative to the YAML.
+Use `--output` to choose another fresh directory.
+
 The workspace allowance is an estimated RAM admission limit, not an output disk-size
 limit or a process RSS cap; it does not reserve 4 GiB. Set it explicitly to suit
 the job allocation. `visits` remains a compatibility alias for `records_per_individual`;
@@ -36,6 +39,15 @@ the existing selection key; output PLINK rows are parent-first. Gaussian residua
 streams use record-unit and trait identities; missingness uses a separate domain.
 This is marker-derived truth, not an exact Gaussian H draw or covariance-recovery
 calibration. Existing R RNG streams are not silently substituted or changed.
+
+For a repeatability design, set `individual_environment_covariance` to an
+optional positive-definite trait covariance matrix. The simulator draws one
+permanent environmental effect per animal and uses it for all that animal's
+records. It writes `true_individual_environment.csv` separately from additive
+breeding-value truth and adds an `individual_environment` column to
+`record_truth.csv` when this covariance is supplied. The R interface accepts
+the same option as a numeric matrix. Existing recipes preserve their output
+and random streams when the option is omitted.
 
 CSV/JSON outputs are directly readable from R/Python, with true genetic values
 separated from observed phenotype records. effective_settings.json records

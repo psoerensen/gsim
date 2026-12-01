@@ -772,7 +772,7 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  std::map<std::string,std::string> c;std::string key,value;while(config>>key){need(bool(config>>std::quoted(value)),"malformed simulation setting");need(c.emplace(key,value).second,"duplicate simulation setting");}need(config.eof(),"malformed simulation settings");
  if(magic=="GSIM_MARKER_FREE 1"){simulate_marker_free(c,destination);return;}
  if(magic=="GSIM_CROSSES 1"){simulate_crosses(c,destination);return;}
- const std::set<std::string> allowed{"pedigree","variants","founders","effects","traits","seed","genotyped","phenotyped","records_per_individual","visits","missing_rate","residual_covariance","maximum_memory_bytes","export_truth_phases"};for(const auto&kv:c)need(allowed.count(kv.first),"unknown simulation setting: "+kv.first);
+ const std::set<std::string> allowed{"pedigree","variants","founders","effects","traits","seed","genotyped","phenotyped","records_per_individual","visits","missing_rate","residual_covariance","individual_environment_covariance","maximum_memory_bytes","export_truth_phases"};for(const auto&kv:c)need(allowed.count(kv.first),"unknown simulation setting: "+kv.first);
  for(auto k:{"pedigree","variants","founders","effects","traits"})need(c.count(k),std::string("missing simulation setting: ")+k);
  auto get=[&](const char*k,const char*d){return c.count(k)?c.at(k):std::string(d);};
  auto traits=words(c.at("traits"));U q=traits.size();need(q>0&&q<=64,"workflow supports 1..64 traits");std::set<std::string> distinct;for(auto&t:traits)need(distinct.insert(id(t)).second,"duplicate trait");
@@ -782,9 +782,18 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  auto pedigree=metadata::ValidatedSampleMetadata::read_fam(c.at("pedigree"));const auto& pop=pedigree.records();U n=pop.size();auto variants=metadata::ValidatedVariantMetadata::read_bim(c.at("variants"));U m=variants.size();need(n>0&&m>0,"empty simulation domain");
  U ng=c.count("genotyped")?count(c.at("genotyped")):n,np=c.count("phenotyped")?count(c.at("phenotyped")):n;need(ng>0&&ng<=n&&np>0&&np<=n,"selection count out of range");
  long double bytes=16.L*((n+63)/64)*m+16.L*q*n+16.L*q*m+16.L*ng*std::min<U>(m,128)+256.L*n;
+ const bool has_environment = c.count("individual_environment_covariance") != 0;
+ if (has_environment) bytes += 8.L*q*n + 16.L*q*q;
  need(bytes<=budget,"simulation working-memory admission exceeds maximum_memory_bytes");need(n<=std::numeric_limits<std::size_t>::max()/q&&m<=std::numeric_limits<std::size_t>::max()/q,"simulation extent overflow");
  V covariance(q*q,0);for(U t=0;t<q;++t)covariance[t*q+t]=1;
  if(c.count("residual_covariance")){auto w=words(c.at("residual_covariance"));need(w.size()==q*q,"residual covariance extent");for(U i=0;i<w.size();++i)covariance[i]=real(w[i]);}V L=factor(covariance,q);
+ V environment_covariance;
+ if (has_environment) {
+  const auto entries = words(c.at("individual_environment_covariance"));
+  need(entries.size() == q*q, "individual environment covariance extent");
+  for (const auto& entry : entries) environment_covariance.push_back(real(entry));
+ }
+ const V environment_factor = has_environment ? factor(environment_covariance,q) : V{};
  std::map<std::string,U> index;std::vector<U> sire(n,n),dam(n,n);for(U i=0;i<n;++i){id(pop[i].individual_id);need(index.emplace(pop[i].individual_id,i).second,"duplicate animal ID");}
  for(U i=0;i<n;++i){for(auto pair:{std::make_pair(pop[i].paternal_id,&sire[i]),std::make_pair(pop[i].maternal_id,&dam[i])})if(pair.first!="0"){need(index.count(pair.first)&&index.at(pair.first)<i,"workflow pedigree must be parent-first with both parents recorded");*pair.second=index.at(pair.first);}need((sire[i]==n)==(dam[i]==n),"workflow requires zero or two known parents");}
  V positions(m);std::set<std::string> marker_ids;auto chromosome=variants.records()[0].chromosome;
@@ -810,12 +819,80 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  std::vector<metadata::SimulationSampleMetadata> chosen;for(U i:selected)chosen.push_back(pop[i]);(void)metadata::ValidatedSampleMetadata(chosen,true).write_fam((stage/"genotypes.fam").string(),false);
  auto ped=output(stage/"pedigree.csv");ped<<"animal,sire,dam\n";for(const auto&p:pop)ped<<p.individual_id<<','<<p.paternal_id<<','<<p.maternal_id<<'\n';ped.close();need(bool(ped),"pedigree write failed");
  auto truth=output(stage/"true_breeding_values.csv");truth<<"animal,trait,true_breeding_value\n";for(U i=0;i<n;++i)for(U t=0;t<q;++t)truth<<pop[i].individual_id<<','<<traits[t]<<','<<genetic[i+t*n]<<'\n';truth.close();need(bool(truth),"truth write failed");
- auto values=output(stage/"phenotypes.csv"),record=output(stage/"record_truth.csv");values<<"record_id,animal";for(const auto&t:traits)values<<','<<t;values<<'\n';record<<"record_id,animal,trait,genetic,residual,phenotype,observed\n";
- U blocks=0,scalars=0;for(U i:observed)for(U visit=0;visit<visits;++visit){auto unit=pop[i].individual_id+":"+std::to_string(visit+1);std::vector<bool> keep(q);V residual(q,0);for(U t=0;t<q;++t){keep[t]=breeding::stream(seed+4,unit,traits[t],"missingness").uniform()>=missing;for(U j=0;j<q;++j){auto e=breeding::stream(seed+3,unit,traits[j],"residual");residual[t]+=L[t+j*q]*e.normal();}}bool any=std::any_of(keep.begin(),keep.end(),[](bool x){return x;});if(any){values<<unit<<','<<pop[i].individual_id;++blocks;}
- for(U t=0;t<q;++t){double y=genetic[i+t*n]+residual[t];need(std::isfinite(y),"nonfinite phenotype");record<<unit<<','<<pop[i].individual_id<<','<<traits[t]<<','<<genetic[i+t*n]<<','<<residual[t]<<','<<y<<','<<(keep[t]?1:0)<<'\n';if(any){values<<',';if(keep[t]){values<<y;++scalars;}else values<<"NA";}}if(any)values<<'\n';}
+ V environment;
+ if (has_environment) {
+  environment.assign(n*q,0.);
+  auto individual_truth = output(stage/"true_individual_environment.csv");
+  individual_truth << "animal,trait,true_individual_environment\n";
+  for (U i=0;i<n;++i) {
+   const auto& animal_id = pop[i].individual_id;
+   for (U j=0;j<q;++j) {
+    auto stream = breeding::stream(seed,animal_id,traits[j],"marker_individual_environment");
+    const double draw = stream.normal();
+    for (U t=0;t<q;++t) environment[i+t*n] += environment_factor[t+j*q]*draw;
+   }
+   for (U t=0;t<q;++t)
+    individual_truth << animal_id << ',' << traits[t] << ',' << environment[i+t*n] << '\n';
+  }
+  individual_truth.close();
+  need(bool(individual_truth),"individual environment truth write failed");
+ }
+ auto values=output(stage/"phenotypes.csv"),record=output(stage/"record_truth.csv");
+ values << "record_id,animal";
+ for (const auto& trait : traits) values << ',' << trait;
+ values << '\n';
+ record << "record_id,animal,trait,genetic";
+ if (has_environment) record << ",individual_environment";
+ record << ",residual,phenotype,observed\n";
+ U blocks=0,scalars=0;
+ for (U i : observed) {
+  for (U visit=0;visit<visits;++visit) {
+   const auto unit=pop[i].individual_id+":"+std::to_string(visit+1);
+   std::vector<bool> keep(q);
+   V residual(q,0);
+   for (U t=0;t<q;++t) {
+    keep[t]=breeding::stream(seed+4,unit,traits[t],"missingness").uniform()>=missing;
+    for (U j=0;j<q;++j) {
+     auto noise=breeding::stream(seed+3,unit,traits[j],"residual");
+     residual[t]+=L[t+j*q]*noise.normal();
+    }
+   }
+   const bool any=std::any_of(keep.begin(),keep.end(),[](bool x){return x;});
+   if (any) {
+    values << unit << ',' << pop[i].individual_id;
+    ++blocks;
+   }
+   for (U t=0;t<q;++t) {
+    double y=genetic[i+t*n]+residual[t];
+    if (has_environment) y+=environment[i+t*n];
+    need(std::isfinite(y),"nonfinite phenotype");
+    record << unit << ',' << pop[i].individual_id << ',' << traits[t] << ',' << genetic[i+t*n];
+    if (has_environment) record << ',' << environment[i+t*n];
+    record << ',' << residual[t] << ',' << y << ',' << (keep[t]?1:0) << '\n';
+    if (any) {
+     values << ',';
+     if (keep[t]) { values << y; ++scalars; }
+     else values << "NA";
+    }
+   }
+   if (any) values << '\n';
+  }
+ }
  need(blocks>0,"all phenotypes missing");values.close();record.close();need(bool(values)&&bool(record),"record write failed");
- auto settings=output(stage/"effective_settings.json");settings<<"{\n  \"schema\": \"gsim.simulation/v1\",\n  \"seed\": "<<seed<<",\n  \"genotyped\": "<<ng<<",\n  \"phenotyped\": "<<np<<",\n  \"records_per_individual\": "<<visits<<",\n  \"visits\": "<<visits<<",\n  \"missing_rate\": "<<missing<<",\n  \"maximum_memory_bytes\": "<<budget<<",\n  \"traits\": [";for(U t=0;t<q;++t){if(t)settings<<',';settings<<std::quoted(traits[t]);}settings<<"],\n  \"residual_covariance_row_major\": [";for(U i=0;i<q*q;++i){if(i)settings<<',';settings<<covariance[i];}settings<<"]\n}\n";settings.close();need(bool(settings),"settings write failed");
+ auto settings=output(stage/"effective_settings.json");settings<<"{\n  \"schema\": \"gsim.simulation/v1\",\n  \"seed\": "<<seed<<",\n  \"genotyped\": "<<ng<<",\n  \"phenotyped\": "<<np<<",\n  \"records_per_individual\": "<<visits<<",\n  \"visits\": "<<visits<<",\n  \"missing_rate\": "<<missing<<",\n  \"maximum_memory_bytes\": "<<budget<<",\n  \"traits\": [";for(U t=0;t<q;++t){if(t)settings<<',';settings<<std::quoted(traits[t]);}settings<<"],\n  \"residual_covariance_row_major\": [";for(U i=0;i<q*q;++i){if(i)settings<<',';settings<<covariance[i];}settings << ']';
+ if (has_environment) {
+  settings << ",\n  \"individual_environment_covariance_row_major\": [";
+  for (U i=0;i<q*q;++i) {
+   if (i) settings << ',';
+   settings << environment_covariance[i];
+  }
+  settings << ']';
+ }
+ settings<<"\n}\n";settings.close();need(bool(settings),"settings write failed");
  auto manifest=output(stage/"simulation.json");manifest<<"{\n  \"format\": \"gsim.simulation/v1\",\n  \"seed\": "<<seed<<",\n  \"animals\": "<<n<<",\n  \"genotyped\": "<<ng<<",\n  \"markers\": "<<m<<",\n  \"traits\": "<<q<<",\n  \"observation_units\": "<<blocks<<",\n  \"observed_scalars\": "<<scalars<<",\n  \"records_per_individual\": "<<visits<<",\n  \"visits\": "<<visits<<",\n  \"missing_rate\": "<<missing<<",\n  \"maximum_memory_bytes\": "<<budget<<",\n  \"rng\": \"existing identity-keyed SplitMix64 streams and meiosis event sampler\",\n  \"qualification\": \"Frozen pedigree/founder/effect workload; correlated Gaussian residuals. Marker-derived truth, not an exact Gaussian H draw or variance-recovery qualification.\",\n  \"files_fnv1a64\": {";
- bool first=true;for(auto name:{"genotypes.bed","genotypes.bim","genotypes.fam","pedigree.csv","true_breeding_values.csv","phenotypes.csv","record_truth.csv","effective_settings.json"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(name)<<": "<<std::quoted(std::to_string(checksum(stage/name)));}manifest<<"\n  },\n  \"inputs_fnv1a64\": {";first=true;for(auto k:{"pedigree","variants","founders","effects"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(k)<<": "<<std::quoted(std::to_string(checksum(c.at(k))));}manifest<<"\n  }\n}\n";manifest.close();need(bool(manifest),"manifest write failed");for(auto k:{"pedigree","variants","founders","effects"})need(input_identity.at(k)==checksum(c.at(k)),"simulation input changed during reading");fs::rename(stage,out);
+ bool first=true;for(auto name:{"genotypes.bed","genotypes.bim","genotypes.fam","pedigree.csv","true_breeding_values.csv","phenotypes.csv","record_truth.csv","effective_settings.json"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(name)<<": "<<std::quoted(std::to_string(checksum(stage/name)));}if (has_environment)
+  manifest << ",\n    \"true_individual_environment.csv\": "
+           << std::quoted(std::to_string(checksum(stage/"true_individual_environment.csv")));
+ manifest<<"\n  },\n  \"inputs_fnv1a64\": {";first=true;for(auto k:{"pedigree","variants","founders","effects"}){if(!first)manifest<<',';first=false;manifest<<'\n'<<"    "<<std::quoted(k)<<": "<<std::quoted(std::to_string(checksum(c.at(k))));}manifest<<"\n  }\n}\n";manifest.close();need(bool(manifest),"manifest write failed");for(auto k:{"pedigree","variants","founders","effects"})need(input_identity.at(k)==checksum(c.at(k)),"simulation input changed during reading");fs::rename(stage,out);
 }
 }

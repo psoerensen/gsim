@@ -19,7 +19,7 @@ gsim_simulate <- function(simulation, output, base_directory = ".") {
   if(is.list(simulation)&&identical(simulation$schema,"gsim.gaussian_model/v1"))
     return(.gsim_gaussian_simulate(simulation,output,base_directory))
   allowed <- c("schema","inputs","traits","seed","genotyped","phenotyped","records_per_individual","visits",
-               "missing_rate","residual_covariance","maximum_memory_bytes")
+               "missing_rate","residual_covariance","individual_environment_covariance","maximum_memory_bytes")
   if(!is.list(simulation)||is.null(names(simulation))||anyDuplicated(names(simulation))||
      any(!names(simulation)%in%allowed)||!identical(simulation$schema,"gsim.simulation/v1"))
     stop("Invalid simulation schema or unknown keys.",call.=FALSE)
@@ -49,10 +49,12 @@ gsim_simulate <- function(simulation, output, base_directory = ".") {
     v<-simulation$missing_rate;if(!is.numeric(v)||length(v)!=1||!is.finite(v))stop("missing_rate must be finite numeric")
     lines<-c(lines,paste("missing_rate",quote(sprintf("%.17g",v))))
   }
-  if(!is.null(simulation$residual_covariance)) {
-    a<-simulation$residual_covariance
-    if(!is.matrix(a)||!is.numeric(a)||!identical(dim(a),rep(length(traits),2))||any(!is.finite(a)))stop("Residual covariance must be a trait-ordered numeric matrix.")
-    lines<-c(lines,paste("residual_covariance",quote(paste(sprintf("%.17g",as.vector(t(a))),collapse=" "))))
+  for(k in c("residual_covariance","individual_environment_covariance")) {
+    a <- simulation[[k]]
+    if(is.null(a)) next
+    if(!is.matrix(a)||!is.numeric(a)||!identical(dim(a),rep(length(traits),2))||any(!is.finite(a)))
+      stop(paste(k,"must be a trait-ordered numeric matrix"),call.=FALSE)
+    lines <- c(lines,paste(k,quote(paste(sprintf("%.17g",as.vector(t(a))),collapse=" "))))
   }
   if(!is.character(output)||length(output)!=1||is.na(output)||!nzchar(output))stop("output must be a path")
   target<-file.path(normalizePath(dirname(output),winslash="/",mustWork=TRUE),basename(output))
