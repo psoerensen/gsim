@@ -109,6 +109,46 @@ roxygen2. R/standalone outputs and legacy RNG/meiosis/record results were verifi
 on a bounded Windows fixture; Linux/HPC qualification is a separate check.
 
 
+## Structured marker worked examples
+
+The standalone schema `gsim.marker_model/v1` runs the marker workflow under
+`marker` and assembles the requested additional terms. Use
+`gsuite sim simulation.yml` or `gsim simulate simulation.yml`. The output is
+declared once, beside the schema. Input paths inside `marker` resolve beside
+the outer YAML. Native gsim supplies the marker and identity draws.
+
+The optional `effects` block supports correlated `site_covariance` and
+`family_covariance`, fixed or random `genetic_groups`, and `metafounders`
+with a supplied Gamma and trait covariance. Founder assignments and their
+parental fractions determine inherited effects in the simulated observations.
+These are generative worked examples based on explicit marker effects.
+
+Use `projection` with two native marker channels for a maternal
+(`type: maternal`) or age-dependent (`type: random_slope`) observation.
+Maternal records use the dam's second marker channel and a shared dam
+environment. Age-dependent records use the animal's second channel as its
+age slope. The output includes separate channel and record-level truth.
+
+For multiple linear genetic curves, use `projection.type: random_regression`.
+Map each output trait under `projection.traits` to an ordered
+`[intercept_channel, slope_channel]` pair and specify one value in
+`projection.ages` for every recording opportunity. All native channels must
+be assigned once. At each visit, the projection adds age times the slope
+breeding value to the intercept-channel phenotype, retaining that channel's
+residual and missing-data flag. The intercept rows and columns of the
+native residual covariance therefore specify the residual covariance of the
+projected traits. Slope-channel residual draws are discarded. The output
+includes a population-wide age grid, coefficient truth and curve truth,
+including animals without phenotypes.
+
+Use `long_observations: true` to also write the long table for a multivariate
+design. The optional `marker_effect_covariance` uses NumPy to color the
+supplied marker-effect columns before native simulation, preserving their
+overall variance scale.
+
+The outer `simulation.json` records the recipe hash, the native receipts
+and SHA-256 for the assembled output files.
+
 ## Marker-free pedigree and random-intercept populations
 
 The standalone schema `gsim.marker_free/v1` generates breeding values and

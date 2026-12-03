@@ -10,7 +10,8 @@ install(TARGETS gsim_native RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 # Linux reads the interpreter directly from the first line of this launcher.
 configure_file(tools/standalone/gsim "${CMAKE_CURRENT_BINARY_DIR}/gsim" @ONLY NEWLINE_STYLE UNIX)
 install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/gsim" DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES tools/standalone/gsim.py DESTINATION ${CMAKE_INSTALL_DATADIR}/gsim)
+install(FILES tools/standalone/gsim.py tools/standalone/marker_model.py
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/gsim)
 
 option(GSIM_BUILD_BENCHMARK_FIXTURE "Build synthetic LD founder fixture" OFF)
 if(GSIM_BUILD_BENCHMARK_FIXTURE)

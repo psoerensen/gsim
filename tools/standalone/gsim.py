@@ -333,6 +333,12 @@ def main():
  p=argparse.ArgumentParser(prog='gsim');cmd=p.add_subparsers(dest='command',required=True);x=cmd.add_parser('simulate');x.add_argument('recipe',type=Path);x.add_argument('--output',type=Path);x.add_argument('--exe',type=Path);x.add_argument('--model-driver',type=Path);x.add_argument('--model-preparer',type=Path)
  a=p.parse_args();started=time.perf_counter()
  document=yaml.load(a.recipe.read_text(encoding='utf-8-sig'),Loader=Loader)
+ if isinstance(document,dict) and document.get('schema')=='gsim.marker_model/v1':
+  from marker_model import simulate
+  simulate(Path(__file__).resolve(),a.recipe,document,a.output,a.exe)
+  target=a.output.resolve() if a.output is not None else (a.recipe.resolve().parent/document['output']).resolve()
+  print(json.dumps(dict(accepted=True,output=str(target),simulation_seconds=time.perf_counter()-started)))
+  return
  full_gaussian=isinstance(document,dict) and document.get('schema')=='gsim.gaussian_model/v1' and 'model' in document
  recipe=None if full_gaussian else wire(a.recipe)
  exe=a.exe
