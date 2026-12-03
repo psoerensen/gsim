@@ -2,6 +2,7 @@
 #include "gaussian_draws.h"
 #include "breeding_rng.h"
 #include "meiosis_core.h"
+#include "pedigree_kernel.h"
 #include "packed_chromosome.h"
 #include "bed_storage.h"
 #include "hap_storage.h"
@@ -1018,7 +1019,7 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  const bool serial = c.count("serial_residual_type") != 0;
  need(serial == (c.count("serial_residual_parameter") != 0) &&
       (serial || !c.count("serial_residual_positions")), "incomplete serial residual settings");
- long double bytes=16.L*((n+63)/64)*m+16.L*q*n+16.L*q*m+16.L*ng*std::min<U>(m,128)+256.L*n;
+ long double bytes=16.L*((n+63)/64)*m+16.L*q*n+16.L*q*m+16.L*ng*std::min<U>(m,128)+256.L*n+8.L*n; // native animal hashes
  if (serial) bytes += 40.L*visits + 8.L*q;
  const bool has_environment = c.count("individual_environment_covariance") != 0;
  if (has_environment) bytes += 8.L*q*n + 16.L*q*q;
@@ -1087,6 +1088,11 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
  while(founders>>animal){need(bool(founders>>a>>b),"truncated founder phase row");need(index.count(animal),"unknown founder");U i=index.at(animal);need(sire[i]==n&&supplied.insert(i).second&&a.size()==m&&b.size()==m,"invalid founder phase row");for(U j=0;j<m;++j){need((a[j]=='0'||a[j]=='1')&&(b[j]=='0'||b[j]=='1'),"founder phases must be 0/1");h1.set_allele(i,j,a[j]-'0');h2.set_allele(i,j,b[j]-'0');}}need(founders.eof(),"truncated founder phases");for(U i=0;i<n;++i)if(sire[i]==n)need(supplied.count(i),"founder phases missing");
  std::unique_ptr<MarkerAncestry> ancestry;
  if (phased) ancestry=std::make_unique<MarkerAncestry>(c,index,sire,m,q);
+ if (!ancestry) {
+  std::vector<U> animal_hashes(n);
+  for(U i=0;i<n;++i) animal_hashes[i]=breeding::hash(pop[i].individual_id);
+  inherit_pedigree(h1,h2,sire,dam,animal_hashes,positions.data(),seed,breeding::hash(chromosome));
+ } else {
  for(U i=0;i<n;++i) {
   if(sire[i]==n) continue;
   if(ancestry) ancestry->ancestry_fraction(i,sire[i],dam[i]);
@@ -1101,11 +1107,12 @@ void simulate_recipe(const std::string& wire,const std::string& destination){
    if(ancestry) ancestry->transmit(i,parent,side-1,events.starting_haplotype-1,boundaries);
   }
  }
+ }
  V genetic;
  if(ancestry) genetic=ancestry->values(h1,h2,variants,traits,seed);
  else {
  V effects(m*q);std::ifstream ef(c.at("effects"));need(bool(ef),"cannot read marker effects");for(U j=0;j<m;++j){std::string name;ef>>name;need(bool(ef)&&name==variants.records()[j].marker_id,"marker effect order mismatch");for(U t=0;t<q;++t){ef>>effects[j+t*m];need(bool(ef)&&std::isfinite(effects[j+t*m]),"nonfinite/absent marker effect");}}ef>>std::ws;need(ef.eof(),"extra marker effects");
- V centers(m,0);genetic.assign(n*q,0.);U founder_count=supplied.size();for(U j=0;j<m;++j){for(U i:supplied)centers[j]+=h1.allele(i,j)+h2.allele(i,j);centers[j]/=founder_count;for(U i=0;i<n;++i)for(U t=0;t<q;++t)genetic[i+t*n]+=(h1.allele(i,j)+h2.allele(i,j)-centers[j])*effects[j+t*m];}
+ V centers(m,0);genetic.assign(n*q,0.);U founder_count=supplied.size();for(U j=0;j<m;++j){bool zero=true;for(U t=0;t<q;++t)if(effects[j+t*m]!=0.){zero=false;break;}if(zero)continue;for(U i:supplied)centers[j]+=h1.allele(i,j)+h2.allele(i,j);centers[j]/=founder_count;for(U i=0;i<n;++i)for(U t=0;t<q;++t)genetic[i+t*n]+=(h1.allele(i,j)+h2.allele(i,j)-centers[j])*effects[j+t*m];}
  }
  auto selected=sample(pop,ng,seed+1),observed=sample(pop,np,seed+2);std::sort(selected.begin(),selected.end());
  V dominance, dominance_covariance;

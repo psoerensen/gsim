@@ -30,16 +30,19 @@ PhasedHaplotypeMatrix panel(std::uint64_t n, std::uint64_t m, int phase,
         }
     return out;
 }
-void check(const fs::path& root, std::uint64_t n, std::uint64_t m, std::uint64_t batch) {
+void check(const fs::path& root, std::uint64_t n, std::uint64_t m, std::uint64_t batch, std::uint64_t budget = 0u) {
     auto h1 = panel(n,m,1), h2 = panel(n,m,2);
     const auto full = root / "full.hap", batched = root / "batched.hap";
-    { PhasedHapSink sink(full.string(),n,true); sink.append(h1,h2); sink.finalize(); }
-    { PhasedHapSink sink(batched.string(),n,true); sink.begin_chromosome(m);
+    { PhasedHapSink sink(full.string(),n,true,budget); sink.append(h1,h2); sink.finalize(); require(sink.peak_staging_bytes()==0); }
+    { PhasedHapSink sink(batched.string(),n,true,budget); sink.begin_chromosome(m);
       for (std::uint64_t first = 0; first < n; first += batch) {
           auto count = std::min(batch,n-first);
           auto a = panel(count,m,1,first), b = panel(count,m,2,first);
           sink.write_batch(a,b,first);
-      } sink.finalize(); }
+      } sink.finalize();
+      const auto expected = budget >= 2*h1.storage_bytes() ? 2*h1.storage_bytes() : 0u;
+      require(sink.peak_staging_bytes()==expected);
+      require(sink.staged_chromosome_count()==(expected ? 1u : 0u)); }
     const auto actual = bytes(full);
     require(actual == bytes(batched));
     require(actual.size() == 64 + 2*h1.storage_bytes() + 48);
@@ -62,23 +65,45 @@ void check(const fs::path& root, std::uint64_t n, std::uint64_t m, std::uint64_t
     bool rejected=false; try { reader.load_chromosome(0); } catch(const std::exception&) { rejected=true; }
     require(rejected);
 }
+void mixed_chromosomes(const fs::path& root) {
+    for (std::uint64_t budget : {0u,240000u}) {
+        PhasedHapSink sink((root/(budget ? "mixed-staged.hap" : "mixed-direct.hap")).string(),131,true,budget);
+        for (std::uint64_t m : {5000u,5001u}) {
+            sink.begin_chromosome(m);
+            for (std::uint64_t first : {0u,64u,128u}) {
+                auto count=std::min<std::uint64_t>(64,131-first);
+                auto a=panel(count,m,1,first),b=panel(count,m,2,first);
+                sink.write_batch(a,b,first);
+            }
+        }
+        auto a=panel(131,1,1),b=panel(131,1,2);
+        sink.append(a,b); sink.finalize();
+        require(sink.peak_staging_bytes()==(budget ? 240000u : 0u));
+        require(sink.staged_chromosome_count()==(budget ? 1u : 0u));
+    }
+    require(bytes(root/"mixed-staged.hap")==bytes(root/"mixed-direct.hap"));
+}
 int main(int argc,char**argv) { try {
     require(argc==2); fs::path root=argv[1]; fs::create_directories(root);
+    mixed_chromosomes(root);
     check(root,131,5000,64); // blocks cross marker boundaries; partial final batch
     check(root,524353,3,524288); // marker ranges exceed the 64 KiB buffer
+    check(root,131,5000,64,240000); // exact cap: stage the chromosome
+    check(root,131,5000,64,239999); // one byte short: positional fallback
+    check(root,524353,3,524288,1000000); // staging above block size
     auto h=panel(65,2,1); const auto failed=root/"failed.hap";
     { PhasedHapSink sink(failed.string(),65,false); sink.begin_chromosome(2);
       bool rejected=false; try { sink.write_batch(h,h,64); } catch(const std::exception&) { rejected=true; }
       require(rejected); require(sink.state()==HapSinkState::failed); }
     require(!fs::exists(failed));
     const auto incomplete=root/"incomplete.hap";
-    { PhasedHapSink sink(incomplete.string(),128,false); sink.begin_chromosome(2);
+    { PhasedHapSink sink(incomplete.string(),128,false,1024); sink.begin_chromosome(2);
       auto partial=panel(64,2,1); sink.write_batch(partial,partial,0);
       bool rejected=false; try { sink.finalize(); } catch(const std::exception&) { rejected=true; }
       require(rejected); require(sink.state()==HapSinkState::failed); }
     require(!fs::exists(incomplete));
     const auto next=root/"incomplete-next.hap";
-    { PhasedHapSink sink(next.string(),128,false); sink.begin_chromosome(2);
+    { PhasedHapSink sink(next.string(),128,false,1024); sink.begin_chromosome(2);
       auto partial=panel(64,2,1); sink.write_batch(partial,partial,0);
       bool rejected=false; try { sink.begin_chromosome(3); } catch(const std::exception&) { rejected=true; }
       require(rejected); require(sink.state()==HapSinkState::failed); }

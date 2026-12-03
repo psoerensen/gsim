@@ -100,6 +100,12 @@ static SEXP bed_accumulate(SEXP files, SEXP file_index, SEXP columns,
                     INTEGER(VECTOR_ELT(spec, 1))[0], INTEGER(VECTOR_ELT(spec, 2))[0]);
                 rows = VECTOR_ELT(spec, 3); active = f;
             }
+            bool zero = true;
+            for (int t=0;t<traits;++t) if (REAL(effects)[t*c+j]!=0.0) { zero=false; break; }
+            // Preserve nonfinite intermediate behavior for extreme transforms.
+            if (zero && std::isfinite((REAL(replacement)[j]-REAL(center)[j])/REAL(scale)[j]) &&
+                std::isfinite(-REAL(center)[j]/REAL(scale)[j]) &&
+                std::isfinite((2.0-REAL(center)[j])/REAL(scale)[j])) continue;
             reader->read_record(INTEGER(columns)[j] - 1);
             if (!heterozygote) {
                 reader->add_variant(INTEGER(rows), ns, REAL(replacement)[j], REAL(center)[j],

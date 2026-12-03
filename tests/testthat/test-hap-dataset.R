@@ -301,3 +301,38 @@ testthat::test_that("HAP block I/O preserves bytes across markers and partial ba
   gsim:::.gsim_packed_close(pair$h1); gsim:::.gsim_packed_close(pair$h2)
   gsim:::.gsim_hap_dataset_close(reader)
 })
+testthat::test_that("HAP staging is opt-in, bounded, and byte-identical", {
+  root <- tempfile("hap-staging-"); dir.create(root)
+  on.exit(unlink(root,recursive=TRUE),add=TRUE)
+  previous <- Sys.getenv("GSIM_HAP_STAGING_BYTES",unset=NA_character_)
+  on.exit(if(is.na(previous)) Sys.unsetenv("GSIM_HAP_STAGING_BYTES") else
+    Sys.setenv(GSIM_HAP_STAGING_BYTES=previous),add=TRUE)
+  n<-131L; m<-5000L; ids<-paste0("s",seq_len(n)); markers<-paste0("m",seq_len(m))
+  a<-outer(seq_len(n),seq_len(m),function(i,j)(i+j+j%/%7L)%%2L)
+  b<-outer(seq_len(n),seq_len(m),function(i,j)(i*3L+j%/%3L)%%2L)
+  dimnames(a)<-dimnames(b)<-list(ids,markers)
+  samples<-gsim:::.gsim_plink_sample_metadata(ids)
+  reference<-NULL
+  for(cap in c(0,239999,240000)) {
+    Sys.setenv(GSIM_HAP_STAGING_BYTES=sprintf("%.0f",cap))
+    prefix<-file.path(root,paste0("cap-",cap))
+    sink<-gsim:::.gsim_hap_dataset_create(prefix,samples)
+    gsim:::.gsim_hap_dataset_begin_chromosome(sink,"chr",.hap_variants("chr",markers))
+    for(first in c(1L,65L,129L)) {
+      rows<-first:min(n,first+63L)
+      pair<-.hap_pack_pair(a[rows,,drop=FALSE],b[rows,,drop=FALSE])
+      gsim:::.gsim_hap_dataset_write_batch(sink,pair$h1,pair$h2,first-1L)
+      gsim:::.gsim_packed_close(pair$h1); gsim:::.gsim_packed_close(pair$h2)
+    }
+    result<-gsim:::.gsim_hap_dataset_finalize(sink)
+    testthat::expect_identical(result$staging_budget_bytes,cap)
+    testthat::expect_identical(result$peak_staging_bytes,if(cap==240000)240000 else 0)
+    testthat::expect_identical(result$staged_chromosome_count,if(cap==240000)1 else 0)
+    actual<-readBin(paste0(prefix,".hap"),"raw",n=1e6)
+    if(is.null(reference))reference<-actual else testthat::expect_identical(actual,reference)
+  }
+  Sys.setenv(GSIM_HAP_STAGING_BYTES="-1")
+  rejected<-try(gsim:::.gsim_hap_dataset_create(file.path(root,"invalid"),samples),silent=TRUE)
+  testthat::expect_identical(inherits(rejected,"try-error"),TRUE)
+  testthat::expect_identical(file.exists(file.path(root,"invalid.hap")),FALSE)
+})

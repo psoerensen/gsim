@@ -224,3 +224,21 @@ is explicitly rejected; W and internally simulated paths retain dense returns.
 See the [focused qualification](../qualification/glist_bounded_accumulation.md)
 for baseline, allocation and resource evidence. Historical phenotype reports
 retain their original dense-path measurements.
+
+### Zero-effect accumulation
+
+The native additive and dominance BED accumulators skip the record read and
+sample updates when every trait effect for that marker is exactly zero.
+Marker/file/transform/effect validation still applies, including BED header
+and extent checks for a file whose effects are all zero. Extreme transforms
+that could produce nonfinite intermediate values retain their original path.
+Active markers remain in the original order, with the original per-marker
+sum order and missing-dosage replacement. Full effect matrices, centers,
+marker identities and simulation truth are retained; there is no causal-set
+resampling or changed calibration. Supported standalone ordinary marker
+recipes likewise skip zero-effect accumulation from their packed phases.
+This does not skip independent dominance or ancestry computations.
+
+For sparse effects, this reduces packed-record reads and dosage arithmetic;
+it does not remove required full-panel allele-frequency preparation, optional
+summary statistics, or truth output. See the [focused checks](../qualification/simulation_optimizations.md).

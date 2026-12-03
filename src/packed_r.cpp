@@ -14,8 +14,11 @@
 #include "bed_reader.h"
 #include "hap_storage.h"
 #include "packed_chromosome.h"
+#include "pedigree_kernel.h"
+#include "breeding_rng.h"
 
 #include "native_r.h"
+#include <R_ext/Utils.h>
 
 namespace {
 
@@ -44,6 +47,12 @@ struct HapReader {
 
 [[noreturn]] void fail(const std::string& message) {
     throw std::runtime_error(message);
+}
+
+void check_pedigree_interrupt() {
+    // Catch R's nonlocal jump before unwinding native vectors with an exception.
+    if (!R_ToplevelExec([](void*) { R_CheckUserInterrupt(); }, nullptr))
+        fail("pedigree simulation interrupted");
 }
 
 Packed* require_packed(SEXP pointer) {
@@ -114,6 +123,51 @@ double exact_r_number(std::uint64_t value, const char* field) {
 
 } // namespace
 
+// Common production path: one call/chromosome, without audit or mutation.
+extern "C" SEXP C_gsim_packed_pedigree_fill(SEXP a, SEXP b, SEXP source_a, SEXP source_b,
+    SEXP sire_sexp, SEXP dam_sexp, SEXP founder_sexp, SEXP animals, SEXP chromosome,
+    SEXP positions, SEXP seed_sexp) {
+    try {
+        auto& h1=require_packed(a)->value; auto& h2=require_packed(b)->value;
+        const auto& f1=require_packed(source_a)->value; const auto& f2=require_packed(source_b)->value;
+        const auto n=h1.individual_count(), m=h1.marker_count();
+        if(TYPEOF(sire_sexp)!=INTSXP || TYPEOF(dam_sexp)!=INTSXP || TYPEOF(founder_sexp)!=INTSXP ||
+           TYPEOF(animals)!=STRSXP || XLENGTH(sire_sexp)!=n || XLENGTH(dam_sexp)!=n ||
+           XLENGTH(founder_sexp)!=n || XLENGTH(animals)!=n || TYPEOF(positions)!=REALSXP || XLENGTH(positions)!=m ||
+           h2.individual_count()!=n || h2.marker_count()!=m || f1.marker_count()!=m || f2.marker_count()!=m ||
+           f1.individual_count()!=f2.individual_count()) fail("packed pedigree dimensions do not align");
+        if(TYPEOF(seed_sexp)!=REALSXP || XLENGTH(seed_sexp)!=1 || !R_FINITE(REAL(seed_sexp)[0]) ||
+           REAL(seed_sexp)[0]<0 || REAL(seed_sexp)[0]>9007199254740991.0 ||
+           std::floor(REAL(seed_sexp)[0])!=REAL(seed_sexp)[0]) fail("invalid pedigree seed");
+        const auto chromosome_hash=breeding::hash(scalar_utf8(chromosome,"chromosome"));
+        std::vector<std::uint64_t> sire(n),dam(n),hashes(n);
+        for(std::uint64_t i=0;i<n;++i) {
+            if (i % 1024u == 0u) check_pedigree_interrupt();
+            const int s=INTEGER(sire_sexp)[i], d=INTEGER(dam_sexp)[i], f=INTEGER(founder_sexp)[i];
+            if((s!=NA_INTEGER && (s<0 || static_cast<std::uint64_t>(s)>=n))||
+               (d!=NA_INTEGER && (d<0 || static_cast<std::uint64_t>(d)>=n)) || STRING_ELT(animals,i)==NA_STRING)
+                fail("invalid pedigree parent or animal identity");
+            sire[i]=s==NA_INTEGER ? n : static_cast<std::uint64_t>(s);
+            dam[i]=d==NA_INTEGER ? n : static_cast<std::uint64_t>(d);
+            if((s==NA_INTEGER && (f==NA_INTEGER || f<0 || static_cast<std::uint64_t>(f)>=f1.individual_count())) ||
+               (s!=NA_INTEGER && f!=NA_INTEGER)) fail("invalid pedigree founder mapping");
+            hashes[i]=breeding::hash(Rf_translateCharUTF8(STRING_ELT(animals,i)));
+        }
+        // Validate once before modifying caller-owned packed destinations.
+        gsim::native::validate_pedigree_map(REAL(positions),m);
+        gsim::native::validate_pedigree_parents(sire,dam);
+        for(std::uint64_t i=0;i<n;++i) if(sire[i]==n) {
+            if (i % 1024u == 0u) check_pedigree_interrupt();
+            h1.copy_interval(i,f1,INTEGER(founder_sexp)[i],0,m-1);
+            h2.copy_interval(i,f2,INTEGER(founder_sexp)[i],0,m-1);
+        }
+        // The shared driver also validates its native inputs once per chromosome.
+        gsim::native::inherit_pedigree(h1,h2,sire,dam,hashes,REAL(positions),
+            static_cast<std::uint64_t>(REAL(seed_sexp)[0]),chromosome_hash,check_pedigree_interrupt);
+        return R_NilValue;
+    } catch(const std::exception& ex) { Rf_error("native packed pedigree: %s",ex.what()); }
+    return R_NilValue;
+}
 extern "C" SEXP C_gsim_packed_pack(SEXP values) {
     try {
         if (TYPEOF(values) != RAWSXP || !Rf_isMatrix(values)) {
@@ -626,13 +680,17 @@ extern "C" SEXP C_gsim_packed_hap_sink_cancel(SEXP sink_pointer) {
 extern "C" SEXP C_gsim_packed_hap_sink_info(SEXP sink_pointer) {
     try {
         HapSink* sink = require_hap_sink(sink_pointer);
-        SEXP values = PROTECT(Rf_allocVector(REALSXP, 4));
+        SEXP values = PROTECT(Rf_allocVector(REALSXP, 7));
         REAL(values)[0] = exact_r_number(sink->value.individual_count(), "HAP individual count");
         REAL(values)[1] = exact_r_number(sink->value.marker_count(), "HAP marker count");
         REAL(values)[2] = exact_r_number(sink->value.chromosome_count(), "HAP chromosome count");
         REAL(values)[3] = exact_r_number(sink->value.bytes_written(), "HAP byte count");
+        REAL(values)[4] = exact_r_number(sink->value.staging_budget(), "HAP staging budget");
+        REAL(values)[5] = exact_r_number(sink->value.peak_staging_bytes(), "HAP peak staging bytes");
+        REAL(values)[6] = exact_r_number(sink->value.staged_chromosome_count(), "HAP staged chromosomes");
         set_names(values, {"individual_count", "marker_count",
-                           "chromosome_count", "bytes_written"});
+                           "chromosome_count", "bytes_written", "staging_budget_bytes",
+                           "peak_staging_bytes", "staged_chromosome_count"});
         const auto state_code = sink->value.state();
         const char* state = state_code == gsim::native::HapSinkState::open
                                 ? "open"

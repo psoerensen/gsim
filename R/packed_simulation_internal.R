@@ -393,15 +393,17 @@
                "' has one known parent; missing ", missing_side,
                " is not supported.")
   }
-  for (i in which(!founder)) {
-    if (is.na(sire_position[[i]]) || is.na(dam_position[[i]])) {
+  missing_parent <- is.na(sire_position) | is.na(dam_position)
+  invalid_parent <- which(!founder & (missing_parent |
+    sire_position >= seq_along(canonical) | dam_position >= seq_along(canonical)))
+  if (length(invalid_parent)) {
+    i <- invalid_parent[[1L]]
+    if (missing_parent[[i]]) {
       .gsim_stop("Recorded parent of animal '", tab$animal[[i]],
                  "' is absent from canonical_order.")
     }
-    if (sire_position[[i]] >= i || dam_position[[i]] >= i) {
-      .gsim_stop("Canonical parent-before-offspring contract is violated for animal '",
-                 tab$animal[[i]], "'.")
-    }
+    .gsim_stop("Canonical parent-before-offspring contract is violated for animal '",
+               tab$animal[[i]], "'.")
   }
 
   if (!is.list(founder_haplotypes) ||
@@ -518,60 +520,70 @@
                          canonical, variant_ids)
   founder_order <- match(founder_ids, supplied_ids)
   founder_positions <- match(founder_ids, canonical)
-  for (i in seq_along(founder_ids)) {
-    .gsim_packed_copy_interval(h1, founder_positions[[i]], source_h1,
-                              founder_order[[i]], 1L, marker_count)
-    .gsim_packed_copy_interval(h2, founder_positions[[i]], source_h2,
-                              founder_order[[i]], 1L, marker_count)
-  }
+  meiosis_rows <- crossover_rows <- list()
+  if (!return_crossovers && mutation_rate == 0) {
+    founder_source <- rep.int(NA_integer_, animal_count)
+    founder_source[founder_positions] <- founder_order - 1L
+    .Call(C_gsim_packed_pedigree_fill, h1, h2, source_h1, source_h2,
+          as.integer(sire_position - 1L), as.integer(dam_position - 1L),
+          founder_source, enc2utf8(canonical), enc2utf8(chromosome[[1L]]),
+          genetic_position, as.double(seed))
+  } else {
+    for (i in seq_along(founder_ids)) {
+      .gsim_packed_copy_interval(h1, founder_positions[[i]], source_h1,
+                                founder_order[[i]], 1L, marker_count)
+      .gsim_packed_copy_interval(h2, founder_positions[[i]], source_h2,
+                                founder_order[[i]], 1L, marker_count)
+    }
 
-  meiosis_rows <- list()
-  crossover_rows <- list()
-  meiosis_number <- 0L
-  crossover_number <- 0L
-  batch_starts <- seq.int(1L, animal_count, by = batch_size)
-  for (batch_start in batch_starts) {
-    batch_end <- min(animal_count, batch_start + batch_size - 1L)
-    for (i in seq.int(batch_start, batch_end)) {
-      if (founder[[i]]) next
-      for (side in 1:2) {
-        parent_position <- if (side == 1L) sire_position[[i]] else dam_position[[i]]
-        parent_id <- canonical[[parent_position]]
-        plan <- .Call(
-          C_gsim_meiosis_plan, genetic_position, as.double(seed), canonical[[i]],
-          chromosome[[1L]], as.integer(side)
-        )
-        destination <- if (side == 1L) h1 else h2
-        .gsim_packed_make_gamete(
-          destination, i, h1, h2, parent_position,
-          plan$starting_haplotype, plan$boundaries
-        )
-        if (mutation_rate > 0) .Call(C_gsim_packed_mutate,destination,as.integer(i-1L),
-          mutation_rate,as.double(seed),canonical[[i]],chromosome[[1L]],as.integer(side))
-        if (return_crossovers) {
-          side_name <- if (side == 1L) "paternal" else "maternal"
-          child_phase <- if (side == 1L) "H1" else "H2"
-          meiosis_number <- meiosis_number + 1L
-          meiosis_rows[[meiosis_number]] <- data.frame(
-            animal = canonical[[i]], parent = parent_id,
-            parental_side = side_name, child_phase = child_phase,
-            chromosome = chromosome[[1L]],
-            starting_haplotype = plan$starting_haplotype,
-            crossover_count = length(plan$crossovers),
-            stringsAsFactors = FALSE
+    meiosis_rows <- list()
+    crossover_rows <- list()
+    meiosis_number <- 0L
+    crossover_number <- 0L
+    batch_starts <- seq.int(1L, animal_count, by = batch_size)
+    for (batch_start in batch_starts) {
+      batch_end <- min(animal_count, batch_start + batch_size - 1L)
+      for (i in seq.int(batch_start, batch_end)) {
+        if (founder[[i]]) next
+        for (side in 1:2) {
+          parent_position <- if (side == 1L) sire_position[[i]] else dam_position[[i]]
+          parent_id <- canonical[[parent_position]]
+          plan <- .Call(
+            C_gsim_meiosis_plan, genetic_position, as.double(seed), canonical[[i]],
+            chromosome[[1L]], as.integer(side)
           )
-          if (length(plan$crossovers)) {
-            crossover_number <- crossover_number + 1L
-            crossover_rows[[crossover_number]] <- data.frame(
-              animal = rep.int(canonical[[i]], length(plan$crossovers)),
-              parent = rep.int(parent_id, length(plan$crossovers)),
-              parental_side = rep.int(side_name, length(plan$crossovers)),
-              child_phase = rep.int(child_phase, length(plan$crossovers)),
-              chromosome = rep.int(chromosome[[1L]], length(plan$crossovers)),
-              crossover_index = seq_along(plan$crossovers),
-              genetic_position = plan$crossovers,
+          destination <- if (side == 1L) h1 else h2
+          .gsim_packed_make_gamete(
+            destination, i, h1, h2, parent_position,
+            plan$starting_haplotype, plan$boundaries
+          )
+          if (mutation_rate > 0) .Call(C_gsim_packed_mutate,destination,as.integer(i-1L),
+            mutation_rate,as.double(seed),canonical[[i]],chromosome[[1L]],as.integer(side))
+          if (return_crossovers) {
+            side_name <- if (side == 1L) "paternal" else "maternal"
+            child_phase <- if (side == 1L) "H1" else "H2"
+            meiosis_number <- meiosis_number + 1L
+            meiosis_rows[[meiosis_number]] <- data.frame(
+              animal = canonical[[i]], parent = parent_id,
+              parental_side = side_name, child_phase = child_phase,
+              chromosome = chromosome[[1L]],
+              starting_haplotype = plan$starting_haplotype,
+              crossover_count = length(plan$crossovers),
               stringsAsFactors = FALSE
             )
+            if (length(plan$crossovers)) {
+              crossover_number <- crossover_number + 1L
+              crossover_rows[[crossover_number]] <- data.frame(
+                animal = rep.int(canonical[[i]], length(plan$crossovers)),
+                parent = rep.int(parent_id, length(plan$crossovers)),
+                parental_side = rep.int(side_name, length(plan$crossovers)),
+                child_phase = rep.int(child_phase, length(plan$crossovers)),
+                chromosome = rep.int(chromosome[[1L]], length(plan$crossovers)),
+                crossover_index = seq_along(plan$crossovers),
+                genetic_position = plan$crossovers,
+                stringsAsFactors = FALSE
+              )
+            }
           }
         }
       }
@@ -635,9 +647,13 @@
       founder_source = if (packed_founders) "caller-owned packed handles" else
         "caller-supplied byte matrices packed internally",
       implementation_origin = .gsim_packed_origin(),
+      pedigree_execution = if (!return_crossovers && mutation_rate == 0)
+        "shared native chromosome driver" else "R audit/mutation orchestration",
       decoded_genotypes = return_genotypes
     ),
     memory = list(
+      native_pedigree_index_bytes = if (!return_crossovers && mutation_rate == 0) 24 * animal_count else 0,
+      r_bulk_index_bytes = if (!return_crossovers && mutation_rate == 0) 12 * animal_count else 0,
       founder_raw_bytes = founder_raw_bytes,
       founder_packed_bytes = unname(.gsim_packed_info(source_h1)[[4L]] +
                                       .gsim_packed_info(source_h2)[[4L]]),

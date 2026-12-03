@@ -73,6 +73,8 @@ Reports retain the scope and revision of their own qualification. Historical rec
 
 | Evidence | Scope and reproduction |
 | --- | --- |
+| [Small paired stage timing](qualification/pipeline_optimization_benchmark.md) | 20K-animal local baseline/candidate medians and exact output hashes; warm local files, no HPC/end-to-end extrapolation. |
+| [Native pedigree and sparse-effect checks](qualification/simulation_optimizations.md) | Small raw/audit byte comparisons, dense additive/dominance references and native standalone/R baseline parity; no HPC speed-up claim. |
 | [Genetic extensions](qualification/genetic_extensions.md) | Dominance, environmental interactions and offspring mutation; 800 focused assertions plus the local example, followed by full R CMD check with 1,643 passing assertions, zero errors/warnings and one existing license-file note. |
 | [Bounded Glist accumulation](qualification/glist_bounded_accumulation.md) | 0.15.0 focused parity, malformed-input and bounded resource checks; [script](../tools/qualification/glist_streaming.R). |
 | [Genotypes to phenotypes](qualification/genotypes_to_phenotypes.md) | Small local fixture, qgg dosage/ID parity and phenotype controls; [example](../inst/examples/end_to_end_phenotype.R) and [test](../tests/testthat/test-end-to-end-phenotype.R). |

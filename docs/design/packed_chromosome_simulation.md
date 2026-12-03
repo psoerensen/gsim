@@ -111,6 +111,63 @@ scope and remaining I/O opportunities. Founder working memory is
 `B`, current-chromosome markers `M_c`, and current-batch segment records `S_B`.
 No worker receives a private copy of the reference chromosome.
 
+### Optional chromosome output staging
+
+Set `GSIM_HAP_STAGING_BYTES` before creating a HAP sink to cap additional
+per-sink chromosome staging RAM. Unset, empty, or `0` retains positional writing.
+The setting accepts decimal integer bytes from 0 through 2^53-1, without signs,
+whitespace or unit suffixes. For example, in R:
+
+```r
+Sys.setenv(GSIM_HAP_STAGING_BYTES = "2147483648") # 2 GiB additional staging cap
+```
+
+The shared native implementation fills one chromosome in memory when the two
+packed phases fit the cap and the first write is a partial-sample batch. After
+the final batch it flushes that payload sequentially, then releases the buffer.
+A chromosome larger than the cap falls back to positional writes. Complete-sample
+appends already stream sequentially and allocate no staging buffer. Seeds,
+founder compute batch sizes, HAP bytes, padding and publication rules do not change.
+Allocation or flush errors fail the sink and clean its temporary output.
+
+This controls output staging, not total process RSS. Budget for the current
+reference and generated founder batch, event plans, R objects and the fixed
+64 KiB encoder as well. Concurrent sinks each have their own cap. The default
+biological working-memory formula above excludes this optional extra payload.
+The R HAP manifest reports `staging_budget_bytes`, `peak_staging_bytes` and
+`staged_chromosome_count`. The setting is read once at sink construction by the
+shared native R/standalone storage component; existing standalone complete
+chromosome appends bypass staging and need no extra memory. It does not enable
+additional chromosomes or a new biological workflow in the standalone recipe.
+
+For 400K founders and four equally sized chromosomes totaling 60K markers, a
+chromosome has about 1.5 GB of packed H1/H2 payload. A 2 GiB staging cap therefore
+fits this design within a 5--10 GB job budget, provided the other objects also
+fit. The same allowance is insufficient for arbitrary pedigree chromosomes:
+one 2M-animal, 15K-marker inheritance task already holds about 9 GB of packed
+founder/descendant payload before other overhead. No whole-genome cache is used.
+
+For the ordinary no-audit, zero-mutation pedigree path, R passes validated
+parent/founder mappings to one native chromosome call. Founder copying and
+parent-first inheritance run natively through `pedigree_kernel.h`, shared with
+the standalone ordinary marker recipe. Map and parent validation are bounded
+per chromosome rather than repeated per gamete; exact identity hashes and the
+existing SplitMix64 event sampler are unchanged. Crossover-audit and nonzero
+mutation requests retain the established R orchestration. Standalone ancestry
+transmission retains its coupled allele/ancestry route.
+
+The R native driver uses three uint64 index/hash vectors (24 bytes per animal)
+and bulk R index arguments (12 bytes per animal), in addition to existing
+pedigree metadata and packed chromosomes. These payload estimates are returned
+under `memory$native_pedigree_index_bytes` and `memory$r_bulk_index_bytes`;
+they are not total RSS estimates. Event workspace remains limited to one
+gamete. Standalone adds one 8-byte animal-hash entry per animal and accounts
+for it in memory admission. No full pedigree event table or extra chromosome
+is allocated. R interrupt checks occur on the calling thread, with native
+exception cleanup; no R API is used by a worker thread.
+
+See the [focused optimization checks](../qualification/simulation_optimizations.md)
+for exact oracle, sparse-effect and standalone parity scope.
 Pedigree meiosis intentionally remains single-threaded. Canonical
 parent-before-offspring traversal is unchanged, child H1 is paternal, and child
 H2 is maternal. Arbitrary pedigree sizes can place a parent and child in the

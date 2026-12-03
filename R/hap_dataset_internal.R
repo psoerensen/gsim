@@ -173,7 +173,11 @@
        bytes_written = unname(native[["bytes_written"]]),
        expected_bytes = expected, header_bytes = 64,
        chromosome_table_bytes = 48 * length(sink$chromosome),
-       packed_data_bytes = payload, state = attr(native, "state", exact = TRUE))
+       packed_data_bytes = payload,
+       staging_budget_bytes = unname(native[["staging_budget_bytes"]]),
+       peak_staging_bytes = unname(native[["peak_staging_bytes"]]),
+       staged_chromosome_count = unname(native[["staged_chromosome_count"]]),
+       state = attr(native, "state", exact = TRUE))
 }
 
 .gsim_hap_sink_cancel <- function(sink) {
@@ -332,6 +336,9 @@
     header_bytes = hap_manifest$header_bytes,
     chromosome_table_bytes = hap_manifest$chromosome_table_bytes,
     packed_data_bytes = hap_manifest$packed_data_bytes,
+    staging_budget_bytes = hap_manifest$staging_budget_bytes,
+    peak_staging_bytes = hap_manifest$peak_staging_bytes,
+    staged_chromosome_count = hap_manifest$staged_chromosome_count,
     bim_record_count = unname(bim_info[["record_count"]]),
     fam_record_count = unname(fam_info[["record_count"]]),
     sample_ids = dataset$sample_metadata$individual_id,

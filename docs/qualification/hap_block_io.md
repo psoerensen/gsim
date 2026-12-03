@@ -21,7 +21,7 @@ failures still fail and clean the temporary sink before publication. Output
 file space is consequently materialized by actual batch writes, rather than
 reserved up front; disk-full errors can occur during writing/finalization.
 
-The extra storage workspace stays fixed at 64 KiB per active read/write call.
+With staging disabled, extra storage workspace stays fixed at 64 KiB per active read/write call.
 No whole-genome cache, extra dataset, or unbounded output buffer is introduced.
 
 ## Focused evidence
@@ -75,15 +75,51 @@ No elapsed-time speed-up or BeeGFS syscall reduction has been measured. For
 partial founder batches still seek for each marker/phase range. Library calls
 are not filesystem syscall counts or physical storage traffic.
 
-With a 5--10 GB working-memory allowance, optional chromosome staging is the
-next I/O candidate: this four-chromosome design has about 1.5 GB founder payload
-per chromosome. Retain bounded founder compute batches, fill a chromosome in
-memory and write it sequentially, subject to explicit total-memory admission
-including event plans and metadata. This is a proposal, not implemented here.
-One pedigree chromosome already needs about 9 GB of packed founder/descendant
-payload in this workload, so its storage cannot share that same allowance
-without separate accounting. Avoid caching every chromosome by default.
+## Optional chromosome staging follow-up
+
+After commit `e50e64d`, an opt-in `GSIM_HAP_STAGING_BYTES` cap was added to the
+same native HAP sink. Default remains zero. Partial-sample batches fill a single
+chromosome's canonical little-endian payload in memory when it fits the cap,
+then flush it sequentially after complete coverage. Larger chromosomes retain
+positional writing; complete-sample appends allocate no staging. Buffers are
+released after flushing and on failure. The setting is additional per-sink
+payload allowance, not a total-RSS limit. R manifests report the requested cap,
+peak staging bytes and number of staged chromosomes. See the architecture
+guide for configuration and memory accounting.
+
+This workload's 1.5 GB founder chromosome fits a 2 GiB cap, avoiding the roughly
+2.94 million marker/phase batch-range seeks per chromosome with 98 founder
+batches. There is one payload seek and sequential flush per staged chromosome.
+These are source-level counts, not measured speed-ups or BeeGFS syscall counts.
+There is no intermediate disk dataset or whole-genome buffer. The required
+founder HAP remains available for reuse and provenance; eliminating its later
+reload would require a separate in-memory handoff contract.
+
+Focused staging checks passed on 3 December 2026:
+
+- Native regression: exact 240,000-byte admission, a cap one byte too small,
+  output equality with positional writing, large ranges crossing 64 KiB,
+  complete-sample append bypass, incomplete coverage/failure cleanup, and a
+  single sink switching between staged, over-cap positional, and complete
+  chromosome appends. Peak/counter accounting is checked.
+- Newly built R package in a second empty temporary library: the new block and
+  staging regression assertions passed using the base-R assertion runner.
+  Manifest cap, peak and chromosome count matched both staging and fallback;
+  negative configuration was rejected without publishing an output.
+- Rebuilt temporary standalone native executable: all output files remained
+  byte-identical to R for the same tiny supported shared recipe. This checks
+  the native entry point, not the Python YAML adapter or an HPC workload.
+
+The complete testthat suite remains unrun because testthat is absent in this
+R installation. No large allocations, thread sweep, BeeGFS measurement or
+throughput claim is part of these bounded checks. Native compilation used
+`-Wall -Wextra` without warnings. Shared libraries and the running job were
+not updated. No public R function signature or generated help file changed;
+the new environment control and additive manifest accounting are documented
+in the architecture guide.
 
 Pedigree dispatch/map validation, zero-effect marker accumulation, and detailed
 stage progress remain separate review candidates. The biological design,
 seed identities, installed historical runtime and running benchmark are unchanged.
+
+The subsequently authorized [small paired timing](pipeline_optimization_benchmark.md) compares HAP output and load costs against pre-optimization source on local warm files. It does not establish BeeGFS or million-animal throughput.

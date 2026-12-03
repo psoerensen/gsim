@@ -132,3 +132,16 @@ storage and materialization, as specified in
 implementation here remains the independent exact oracle. Aligned variant, genetic-map, and panel metadata use
 gsim's private metadata layer; the internal packed PLINK dataset layer composes
 that metadata with the private BED sink.
+
+## Native chromosome orchestration
+
+The common public packed path (no crossover audit, mutation rate zero) now
+copies founders and traverses parent-first animals in one native call per
+chromosome. Standalone ordinary marker recipes share that driver. The existing
+identity-keyed event sampler, crossover-to-marker lower_bound convention and
+packed gamete materialization are reused. Audit/mutation and coupled ancestry
+paths remain available with their existing semantics. See the
+[packed architecture](packed_chromosome_simulation.md) for additional index
+memory and the [focused comparison](../qualification/simulation_optimizations.md)
+for the small byte-oracle scope; these changes do not constitute a new
+biological qualification or a measured HPC scaling result.

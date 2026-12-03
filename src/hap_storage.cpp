@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -150,11 +151,26 @@ void read_exact(std::ifstream& input, std::uint64_t offset,
 
 } // namespace
 
+std::uint64_t hap_staging_budget_from_environment() {
+    const char* text = std::getenv("GSIM_HAP_STAGING_BYTES");
+    if (text == nullptr || *text == '\0') return 0u;
+    std::uint64_t value = 0u;
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9' ||
+            value > (9007199254740991ULL - static_cast<unsigned>(*p - '0')) / 10u) {
+            invalid_argument("GSIM_HAP_STAGING_BYTES must be an unsigned integer at most 2^53-1");
+        }
+        value = value * 10u + static_cast<unsigned>(*p - '0');
+    }
+    return value;
+}
+
 PhasedHapSink::PhasedHapSink(std::string destination_utf8,
-                             std::uint64_t individual_count, bool overwrite)
+                             std::uint64_t individual_count, bool overwrite,
+                             std::uint64_t staging_budget)
     : stream_(nullptr), individual_count_(individual_count), marker_count_(0u),
       bytes_written_(0u), overwrite_(overwrite), state_(HapSinkState::failed),
-      chromosome_open_(false), next_individual_(0u) {
+      chromosome_open_(false), next_individual_(0u), staging_budget_(staging_budget) {
     if (destination_utf8.empty()) invalid_argument("HAP destination path must not be empty");
     if (individual_count_ == 0u) invalid_argument("HAP sample count must be positive");
     std::error_code error;
@@ -343,6 +359,17 @@ void PhasedHapSink::write_batch(const PhasedHaplotypeMatrix& h1,
         if (batch_end != individual_count_ && h1.individual_count() % 64u != 0u) {
             invalid_argument("nonfinal HAP batches must contain complete 64-sample words");
         }
+        // Staging is opt-in and only useful for partial-sample batches. Allocate
+        // one chromosome, without zero-filling: validated coverage fills every byte.
+        const std::uint64_t chromosome_bytes = checked_multiply(
+            chromosome.bytes_per_phase, 2u, "HAP staging bytes");
+        if (individual_offset == 0u && batch_end != individual_count_ &&
+            chromosome_bytes <= staging_budget_ &&
+            chromosome_bytes <= std::numeric_limits<std::size_t>::max()) {
+            staging_.reset(new std::uint8_t[static_cast<std::size_t>(chromosome_bytes)]);
+            staging_bytes_ = chromosome_bytes;
+            peak_staging_bytes_ = std::max(peak_staging_bytes_, staging_bytes_);
+        }
         const std::uint64_t destination_words = individual_count_ / 64u +
             static_cast<std::uint64_t>(individual_count_ % 64u != 0u);
         const std::uint64_t first_word = individual_offset / 64u;
@@ -369,7 +396,7 @@ void PhasedHapSink::write_batch(const PhasedHaplotypeMatrix& h1,
                     plane.first,
                     checked_multiply(word_index, 8u, "HAP batch byte offset"),
                     "HAP batch file offset");
-                seek(byte_offset, "seek HAP batch range");
+                if (!staging_) seek(byte_offset, "seek HAP batch range");
                 for (std::uint64_t first = 0u; first < range_words;) {
                     const std::uint64_t count = std::min(buffer_words, range_words - first);
                     for (std::uint64_t word = 0u; word < count; ++word) {
@@ -379,11 +406,30 @@ void PhasedHapSink::write_batch(const PhasedHaplotypeMatrix& h1,
                             contiguous ? index % source_words : index));
                         std::copy(bytes.begin(), bytes.end(), buffer.data() + word * 8u);
                     }
-                    write_bytes(buffer.data(), static_cast<std::size_t>(count * 8u),
-                                "write packed HAP batch range");
+                    if (staging_) {
+                        const auto offset = byte_offset - chromosome.h1_offset + first * 8u;
+                        std::memcpy(staging_.get() + static_cast<std::size_t>(offset), buffer.data(),
+                                    static_cast<std::size_t>(count * 8u));
+                    } else {
+                        write_bytes(buffer.data(), static_cast<std::size_t>(count * 8u),
+                                    "write packed HAP batch range");
+                    }
                     first += count;
                 }
             }
+        }
+        if (batch_end == individual_count_ && staging_) {
+            seek(chromosome.h1_offset, "seek staged HAP chromosome");
+            for (std::uint64_t first = 0u; first < staging_bytes_;) {
+                const auto count = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(65536u, staging_bytes_ - first));
+                write_bytes(staging_.get() + static_cast<std::size_t>(first), count,
+                            "write staged HAP chromosome");
+                first += count;
+            }
+            staging_.reset();
+            staging_bytes_ = 0u;
+            ++staged_chromosome_count_;
         }
         next_individual_ = batch_end;
     } catch (...) {
@@ -485,6 +531,8 @@ void PhasedHapSink::finalize() {
 }
 
 void PhasedHapSink::fail_and_cleanup() noexcept {
+    staging_.reset();
+    staging_bytes_ = 0u;
     if (stream_ != nullptr) {
         (void)std::fclose(stream_);
         stream_ = nullptr;

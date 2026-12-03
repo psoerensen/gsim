@@ -6,11 +6,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace gsim::native {
+
+std::uint64_t hap_staging_budget_from_environment();
 
 enum class HapSinkState : std::uint32_t {
     open = 0u,
@@ -29,7 +32,8 @@ struct HapChromosomeInfo final {
 class PhasedHapSink final {
 public:
     PhasedHapSink(std::string destination_utf8,
-                  std::uint64_t individual_count, bool overwrite);
+                  std::uint64_t individual_count, bool overwrite,
+                  std::uint64_t staging_budget = hap_staging_budget_from_environment());
     ~PhasedHapSink() noexcept;
 
     PhasedHapSink(const PhasedHapSink&) = delete;
@@ -50,6 +54,9 @@ public:
     }
     std::uint64_t bytes_written() const noexcept { return bytes_written_; }
     HapSinkState state() const noexcept { return state_; }
+    std::uint64_t staging_budget() const noexcept { return staging_budget_; }
+    std::uint64_t peak_staging_bytes() const noexcept { return peak_staging_bytes_; }
+    std::uint64_t staged_chromosome_count() const noexcept { return staged_chromosome_count_; }
 
 private:
     void require_open(const char* operation) const;
@@ -74,6 +81,11 @@ private:
     std::vector<HapChromosomeInfo> chromosomes_;
     bool chromosome_open_;
     std::uint64_t next_individual_;
+    std::uint64_t staging_budget_;
+    std::uint64_t staging_bytes_ = 0u;
+    std::uint64_t peak_staging_bytes_ = 0u;
+    std::uint64_t staged_chromosome_count_ = 0u;
+    std::unique_ptr<std::uint8_t[]> staging_;
 };
 
 class PhasedHapReader final {

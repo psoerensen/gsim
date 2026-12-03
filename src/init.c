@@ -20,6 +20,7 @@ extern SEXP C_gsim_meiosis_materialize(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP C_gsim_meiosis_draw(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP,
                                 SEXP);
 extern SEXP C_gsim_meiosis_plan(SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP C_gsim_packed_pedigree_fill(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP C_gsim_packed_pack(SEXP);
 extern SEXP C_gsim_packed_zero(SEXP, SEXP);
 extern SEXP C_gsim_packed_set_marker(SEXP, SEXP, SEXP, SEXP, SEXP);
@@ -108,6 +109,7 @@ static const R_CallMethodDef call_methods[] = {
     {"C_gsim_meiosis_materialize", (DL_FUNC) &C_gsim_meiosis_materialize, 5},
     {"C_gsim_meiosis_draw", (DL_FUNC) &C_gsim_meiosis_draw, 8},
     {"C_gsim_meiosis_plan", (DL_FUNC) &C_gsim_meiosis_plan, 5},
+    {"C_gsim_packed_pedigree_fill", (DL_FUNC) &C_gsim_packed_pedigree_fill, 11},
     {"C_gsim_packed_pack", (DL_FUNC) &C_gsim_packed_pack, 1},
     {"C_gsim_packed_zero", (DL_FUNC) &C_gsim_packed_zero, 2},
     {"C_gsim_packed_set_marker", (DL_FUNC) &C_gsim_packed_set_marker, 5},
