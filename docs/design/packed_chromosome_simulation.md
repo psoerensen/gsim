@@ -98,7 +98,15 @@ The default requests 8,192 samples per batch. Explicit positive sizes are
 rounded up to 64-sample words and capped at the population size; the final
 batch may be partial. The positional HAP sink writes each completed batch to
 its predetermined marker-major range without retaining earlier batches or creating temporary
-per-batch datasets. Founder working memory is
+per-batch datasets. HAP encoding and chromosome loading use fixed 64 KiB
+little-endian buffers. Full-sample appends stream contiguous phase data;
+partial sample batches keep their positional marker ranges. The sink does not
+prewrite a zero payload: aligned sequential batch coverage must be complete
+before another chromosome begins or the file can be finalized. Incomplete or
+failed sinks retain the existing cleanup and publication rules. This shared
+native storage code is compiled into both the R package and standalone build.
+See the [bounded I/O checks](../qualification/hap_block_io.md) for validation
+scope and remaining I/O opportunities. Founder working memory is
 `O((R + B) M_c / 8 + S_B)`, for reference samples `R`, effective batch samples
 `B`, current-chromosome markers `M_c`, and current-batch segment records `S_B`.
 No worker receives a private copy of the reference chromosome.

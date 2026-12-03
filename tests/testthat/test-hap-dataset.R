@@ -266,3 +266,38 @@ testthat::test_that("founder and pedigree packed phases survive HAP and emit exa
            dimnames = dimnames(loaded_h1)))
   gsim:::.gsim_hap_dataset_close(pedigree_reader)
 })
+
+testthat::test_that("HAP block I/O preserves bytes across markers and partial batches", {
+  root <- tempfile("hap-blocks-"); dir.create(root)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+  n <- 131L; m <- 5000L
+  ids <- paste0("s", seq_len(n)); markers <- paste0("m", seq_len(m))
+  a <- outer(seq_len(n), seq_len(m), function(i,j) (i+j+j%/%7L)%%2L)
+  b <- outer(seq_len(n), seq_len(m), function(i,j) (i*3L+j%/%3L)%%2L)
+  storage.mode(a) <- storage.mode(b) <- "raw"
+  dimnames(a) <- dimnames(b) <- list(ids,markers)
+  samples <- gsim:::.gsim_plink_sample_metadata(ids)
+  variants <- .hap_variants("chr-block",markers)
+  whole <- gsim:::.gsim_hap_dataset_create(file.path(root,"whole"),samples)
+  pair <- .hap_pack_pair(a,b)
+  gsim:::.gsim_hap_dataset_append(whole,"chr-block",pair$h1,pair$h2,variants)
+  gsim:::.gsim_hap_dataset_finalize(whole)
+  gsim:::.gsim_packed_close(pair$h1); gsim:::.gsim_packed_close(pair$h2)
+  batched <- gsim:::.gsim_hap_dataset_create(file.path(root,"batched"),samples)
+  gsim:::.gsim_hap_dataset_begin_chromosome(batched,"chr-block",variants)
+  for (first in c(1L,65L,129L)) {
+    rows <- first:min(n,first+63L)
+    pair <- .hap_pack_pair(a[rows,,drop=FALSE],b[rows,,drop=FALSE])
+    gsim:::.gsim_hap_dataset_write_batch(batched,pair$h1,pair$h2,first-1L)
+    gsim:::.gsim_packed_close(pair$h1); gsim:::.gsim_packed_close(pair$h2)
+  }
+  gsim:::.gsim_hap_dataset_finalize(batched)
+  testthat::expect_identical(readBin(file.path(root,"whole.hap"),"raw",n=1e6),
+                            readBin(file.path(root,"batched.hap"),"raw",n=1e6))
+  reader <- gsim:::.gsim_hap_dataset_open(file.path(root,"batched"))
+  pair <- gsim:::.gsim_hap_dataset_load_chromosome(reader,"chr-block")
+  testthat::expect_identical(gsim:::.gsim_packed_unpack(pair$h1),a)
+  testthat::expect_identical(gsim:::.gsim_packed_unpack(pair$h2),b)
+  gsim:::.gsim_packed_close(pair$h1); gsim:::.gsim_packed_close(pair$h2)
+  gsim:::.gsim_hap_dataset_close(reader)
+})

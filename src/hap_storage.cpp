@@ -302,15 +302,9 @@ void PhasedHapSink::begin_chromosome(std::uint64_t chromosome_markers) {
         }
         HapChromosomeInfo info{marker_count_, chromosome_markers, h1_offset,
                                h2_offset, phase_bytes};
-        std::array<std::uint8_t, 65536u> zeros{};
-        std::uint64_t remaining = checked_multiply(
-            phase_bytes, 2u, "HAP chromosome data bytes");
-        while (remaining != 0u) {
-            const std::size_t count = static_cast<std::size_t>(
-                std::min<std::uint64_t>(remaining, zeros.size()));
-            write_bytes(zeros.data(), count, "reserve packed HAP chromosome");
-            remaining -= static_cast<std::uint64_t>(count);
-        }
+        // Do not write a second payload of zeros. Positional batches cover every
+        // phase/marker word exactly once, in sequential aligned sample ranges.
+        // Incomplete coverage cannot advance chromosomes or publish the file.
         chromosomes_.push_back(info);
         marker_count_ = next_markers;
         bytes_written_ = next_bytes;
@@ -352,12 +346,23 @@ void PhasedHapSink::write_batch(const PhasedHaplotypeMatrix& h1,
         const std::uint64_t destination_words = individual_count_ / 64u +
             static_cast<std::uint64_t>(individual_count_ % 64u != 0u);
         const std::uint64_t first_word = individual_offset / 64u;
+        // Bound encoding workspace independently of chromosome and batch size.
+        // Complete-sample appends are contiguous across markers; partial batches
+        // retain their positional ranges in the unchanged marker-major layout.
+        std::array<std::uint8_t, 65536u> buffer{};
+        constexpr std::uint64_t buffer_words = 65536u / 8u;
         for (const auto& plane : {
                  std::make_pair(chromosome.h1_offset, &h1),
                  std::make_pair(chromosome.h2_offset, &h2)}) {
-            for (std::uint64_t marker = 0u; marker < chromosome.marker_count; ++marker) {
+            const std::uint64_t source_words = plane.second->words_per_marker();
+            const bool contiguous = source_words == destination_words;
+            const std::uint64_t ranges = contiguous ? 1u : chromosome.marker_count;
+            const std::uint64_t range_words = contiguous
+                ? checked_multiply(chromosome.marker_count, source_words,
+                                   "HAP contiguous word count") : source_words;
+            for (std::uint64_t range = 0u; range < ranges; ++range) {
                 const std::uint64_t word_index = checked_add(
-                    checked_multiply(marker, destination_words,
+                    checked_multiply(range, destination_words,
                                      "HAP batch marker offset"),
                     first_word, "HAP batch word offset");
                 const std::uint64_t byte_offset = checked_add(
@@ -365,10 +370,18 @@ void PhasedHapSink::write_batch(const PhasedHaplotypeMatrix& h1,
                     checked_multiply(word_index, 8u, "HAP batch byte offset"),
                     "HAP batch file offset");
                 seek(byte_offset, "seek HAP batch range");
-                for (std::uint64_t word = 0u;
-                     word < plane.second->words_per_marker(); ++word) {
-                    write_u64(plane.second->word(marker, word),
-                              "write packed HAP batch word");
+                for (std::uint64_t first = 0u; first < range_words;) {
+                    const std::uint64_t count = std::min(buffer_words, range_words - first);
+                    for (std::uint64_t word = 0u; word < count; ++word) {
+                        const std::uint64_t index = first + word;
+                        const auto bytes = encode_u64(plane.second->word(
+                            contiguous ? index / source_words : range,
+                            contiguous ? index % source_words : index));
+                        std::copy(bytes.begin(), bytes.end(), buffer.data() + word * 8u);
+                    }
+                    write_bytes(buffer.data(), static_cast<std::size_t>(count * 8u),
+                                "write packed HAP batch range");
+                    first += count;
                 }
             }
         }
@@ -598,16 +611,28 @@ PhasedHapReader::load_chromosome(std::uint64_t index) const {
     PhasedHaplotypeMatrix h2(individual_count_, info.marker_count);
     std::ifstream input(path_, std::ios::binary);
     if (!input) throw Error(GBITS_STATUS_IO_ERROR, "cannot reopen HAP input file");
-    std::array<std::uint8_t, 8> bytes{};
+    std::array<std::uint8_t, 65536u> buffer{};
+    constexpr std::uint64_t buffer_words = 65536u / 8u;
     for (auto phase : {std::make_pair(info.h1_offset, &h1),
                        std::make_pair(info.h2_offset, &h2)}) {
-        std::uint64_t offset = phase.first;
-        for (std::uint64_t marker = 0u; marker < info.marker_count; ++marker) {
-            for (std::uint64_t word = 0u; word < phase.second->words_per_marker(); ++word) {
-                read_exact(input, offset, bytes.data(), bytes.size(), "HAP packed word");
-                phase.second->set_word(marker, word, decode_u64(bytes.data()));
-                offset = checked_add(offset, 8u, "HAP packed word offset");
+        // Seek once per phase, then consume bounded contiguous blocks. Decode
+        // explicitly so HAP v1 stays little-endian on every host.
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(phase.first), std::ios::beg);
+        const std::uint64_t words_per_marker = phase.second->words_per_marker();
+        const std::uint64_t total_words = info.bytes_per_phase / 8u;
+        for (std::uint64_t first = 0u; first < total_words;) {
+            const std::uint64_t count = std::min(buffer_words, total_words - first);
+            if (!input || !input.read(reinterpret_cast<char*>(buffer.data()),
+                                     static_cast<std::streamsize>(count * 8u))) {
+                throw Error(GBITS_STATUS_IO_ERROR, "cannot read HAP packed block from HAP file");
             }
+            for (std::uint64_t word = 0u; word < count; ++word) {
+                const std::uint64_t index = first + word;
+                phase.second->set_word(index / words_per_marker, index % words_per_marker,
+                                      decode_u64(buffer.data() + word * 8u));
+            }
+            first += count;
         }
     }
     return std::make_pair(std::move(h1), std::move(h2));
